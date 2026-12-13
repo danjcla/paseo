@@ -556,6 +556,8 @@ function SidebarWorkspaceBody({
   const {
     projects,
     hasProjectsBeforeFilter,
+    hasActiveSearchQuery,
+    matchedAgentByWorkspaceKey,
     resolvedProjectFilters,
     entriesStore,
     workspaceEntriesByKey,
@@ -608,6 +610,8 @@ function SidebarWorkspaceBody({
             projects={projects}
             hasProjectsBeforeFilter={hasProjectsBeforeFilter}
             hasActiveProjectFilter={resolvedProjectFilters.length > 0}
+            hasActiveSearchQuery={hasActiveSearchQuery}
+            matchedAgentByWorkspaceKey={matchedAgentByWorkspaceKey}
             entriesStore={entriesStore}
             workspaceEntriesByKey={workspaceEntriesByKey}
             isRefreshing={isManualRefresh && isRevalidating}

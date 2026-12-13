@@ -38,6 +38,7 @@ describe("sidebar view store", () => {
       hostFilters: [],
       projectFilters: [],
       labelFilter: { labels: [] },
+      searchQuery: "",
     });
   });
 
@@ -325,6 +326,20 @@ describe("sidebar view store", () => {
       }),
     );
     expect(storage.reads).toEqual(["sidebar-view"]);
+  });
+
+  it("sets and clears the ephemeral sidebar search query and resets it on focusHost", () => {
+    const store = useSidebarViewStore.getState();
+    store.setSearchQuery("receipt");
+    expect(useSidebarViewStore.getState().searchQuery).toBe("receipt");
+
+    store.clearSearchQuery();
+    expect(useSidebarViewStore.getState().searchQuery).toBe("");
+
+    store.setSearchQuery("payments");
+    store.focusHost("host-a");
+    expect(useSidebarViewStore.getState().searchQuery).toBe("");
+    expect(useSidebarViewStore.getState().hostFilters).toEqual(["host-a"]);
   });
 });
 

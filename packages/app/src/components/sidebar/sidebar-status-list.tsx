@@ -12,13 +12,16 @@ import {
   useRef,
   useState,
   type MutableRefObject,
+  type ReactElement,
   type ReactNode,
   type Ref,
 } from "react";
 import { useTranslation } from "react-i18next";
 import { View, Text } from "react-native";
 import type { GestureType } from "react-native-gesture-handler";
+import type { CommandCenterWorkspaceAgent } from "@/command-center/results";
 import { navigateToWorkspace } from "@/stores/navigation-active-workspace-store";
+import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { useSidebarSelectedWorkspace } from "@/components/sidebar/sidebar-selected-workspace";
 import { type SidebarWorkspaceEntry } from "@/hooks/use-sidebar-workspaces-list";
 import type { StatusBucket } from "@/hooks/sidebar-status-view-model";
@@ -125,6 +128,7 @@ const ThemedHalfCircle = withUnistyles(function HalfCircle(props: { size: number
 });
 const ThemedCircleX = withUnistyles(CircleX);
 const EMPTY_SHORTCUT_INDEX = new Map<string, number>();
+const EMPTY_MATCHED_AGENTS: ReadonlyMap<string, CommandCenterWorkspaceAgent> = new Map();
 
 function statusWorkspaceKeyExtractor(workspace: SidebarWorkspaceEntry): string {
   return workspace.workspaceKey;
@@ -143,10 +147,14 @@ interface StatusWorkspaceListProps {
   onPinnedWorkspaceReorder: (workspaces: SidebarWorkspaceEntry[], movedKey: string) => void;
   /** Swaps the group list for the label filter's empty state. Never the header above it. */
   sidebarFilterEmpty?: boolean;
+  hasActiveSearchQuery?: boolean;
+  matchedAgentByWorkspaceKey?: ReadonlyMap<string, CommandCenterWorkspaceAgent>;
   parentGestureRef?: MutableRefObject<GestureType | undefined>;
   dragGestureHostActive?: boolean;
   /** Scrolls ahead of the Pinned section. */
   leading?: ReactNode;
+  /** Compact inline filter bar rendered above the Pinned/Workspaces sections inside the scroll. */
+  filterBar?: ReactNode;
 }
 
 export function SidebarStatusWorkspaceList({
@@ -161,10 +169,15 @@ export function SidebarStatusWorkspaceList({
   onToggleWorkspacePin,
   onPinnedWorkspaceReorder,
   sidebarFilterEmpty = false,
+  hasActiveSearchQuery,
+  matchedAgentByWorkspaceKey,
   parentGestureRef,
   dragGestureHostActive,
   leading,
+  filterBar,
 }: StatusWorkspaceListProps) {
+  const isSearchActive = Boolean(hasActiveSearchQuery);
+  const matchedAgents = matchedAgentByWorkspaceKey ?? EMPTY_MATCHED_AGENTS;
   const { t } = useTranslation();
   const activeWorkspaceSelection = useSidebarSelectedWorkspace();
   const collapsedWorkspaceGroupKeys = useSidebarCollapsedSectionsStore(
@@ -190,6 +203,8 @@ export function SidebarStatusWorkspaceList({
       return next;
     });
   }, []);
+  const effectivePinnedCollapsed = pinnedCollapsed && !isSearchActive;
+  const effectiveWorkspacesCollapsed = workspacesCollapsed && !isSearchActive;
   const {
     leadingItem: leadingPinnedWorkspace,
     visibleItems: visiblePinnedWorkspaces,
@@ -198,38 +213,40 @@ export function SidebarStatusWorkspaceList({
   } = useLimitedSidebarGroup({
     items: pinnedWorkspaces,
     selection: activeWorkspaceSelection,
-    expanded: pinnedWorkspacesExpanded,
-    collapsed: pinnedCollapsed,
+    expanded: pinnedWorkspacesExpanded || isSearchActive,
+    collapsed: effectivePinnedCollapsed,
   });
   const workspacesPeek = useMemo(
     () =>
-      workspacesCollapsed
+      effectiveWorkspacesCollapsed
         ? selectCollapsedRow(
             groups.flatMap((group) => group.rows),
             activeWorkspaceSelection,
           )
         : null,
-    [activeWorkspaceSelection, groups, workspacesCollapsed],
+    [activeWorkspaceSelection, effectiveWorkspacesCollapsed, groups],
   );
 
   const visibleOrderInputRef = useRef({
-    workspacesCollapsed,
+    workspacesCollapsed: effectiveWorkspacesCollapsed,
     workspacesPeek,
     leadingPinnedWorkspace,
     visiblePinnedWorkspaces,
     groups,
     collapsedWorkspaceGroupKeys,
     expandedGroupKeys,
+    hasActiveSearchQuery: isSearchActive,
     activeWorkspaceSelection,
   });
   visibleOrderInputRef.current = {
-    workspacesCollapsed,
+    workspacesCollapsed: effectiveWorkspacesCollapsed,
     workspacesPeek,
     leadingPinnedWorkspace,
     visiblePinnedWorkspaces,
     groups,
     collapsedWorkspaceGroupKeys,
     expandedGroupKeys,
+    hasActiveSearchQuery: isSearchActive,
     activeWorkspaceSelection,
   };
 
@@ -252,9 +269,12 @@ export function SidebarStatusWorkspaceList({
         const { leadingItem, visibleItems } = selectSidebarGroupVisibility({
           items: group.rows,
           selection: current.activeWorkspaceSelection,
-          expanded: current.expandedGroupKeys.has(group.key),
+          expanded: current.hasActiveSearchQuery || current.expandedGroupKeys.has(group.key),
           // A group with no header has nothing to collapse it with.
-          collapsed: group.leading !== null && current.collapsedWorkspaceGroupKeys.has(group.key),
+          collapsed:
+            !current.hasActiveSearchQuery &&
+            group.leading !== null &&
+            current.collapsedWorkspaceGroupKeys.has(group.key),
           policy: STATUS_GROUP_VISIBILITY,
         });
         if (leadingItem) keys.push(leadingItem.workspaceKey);
@@ -291,6 +311,7 @@ export function SidebarStatusWorkspaceList({
         canPin={supportsPinningByServerId.get(workspace.serverId) === true}
         onToggleWorkspacePin={onToggleWorkspacePin}
         onWorkspacePress={onWorkspacePress}
+        matchedAgent={matchedAgents.get(workspace.workspaceKey) ?? null}
         drag={input?.drag}
         isDragging={input?.isDragging}
         dragHandleProps={input?.dragHandleProps}
@@ -298,6 +319,7 @@ export function SidebarStatusWorkspaceList({
     ),
     [
       hostBadgeByServerId,
+      matchedAgents,
       onToggleWorkspacePin,
       onWorkspacePress,
       projectIconByProjectViewKey,
@@ -327,6 +349,8 @@ export function SidebarStatusWorkspaceList({
       groups={groups}
       collapsedWorkspaceGroupKeys={collapsedWorkspaceGroupKeys}
       expandedGroupKeys={expandedGroupKeys}
+      hasActiveSearchQuery={isSearchActive}
+      matchedAgentByWorkspaceKey={matchedAgents}
       onToggleGroupWorkspacesExpanded={toggleGroupWorkspacesExpanded}
       projectIconByProjectViewKey={projectIconByProjectViewKey}
       shortcutIndex={statusShortcutIndex}
@@ -344,47 +368,27 @@ export function SidebarStatusWorkspaceList({
   ) : null;
   const content = (
     <>
-      {pinnedWorkspaces.length > 0 ? (
-        <View testID="sidebar-pinned-section">
-          <SidebarSectionHeader
-            title={t("sidebar.pinned.title")}
-            collapsed={pinnedCollapsed}
-            onToggle={togglePinnedCollapsed}
-            ruled={false}
-            peek={leadingPinnedWorkspace !== null}
-            testID="sidebar-pinned-section-header"
-          />
-          {pinnedCollapsed && !leadingPinnedWorkspace ? null : (
-            <SidebarSectionBody first="row" last={canTogglePinnedWorkspaces ? "link" : "row"}>
-              {leadingPinnedWorkspace ? renderPinnedWorkspaceRow(leadingPinnedWorkspace) : null}
-              {pinnedCollapsed ? null : (
-                <DraggableList
-                  testID="sidebar-pinned-list"
-                  data={visiblePinnedWorkspaces}
-                  keyExtractor={statusWorkspaceKeyExtractor}
-                  renderItem={renderPinnedWorkspace}
-                  onDragEnd={onPinnedWorkspaceReorder}
-                  scrollEnabled={false}
-                  useDragHandle
-                  nestable={platformIsNative}
-                  simultaneousGestureRef={parentGestureRef}
-                  gestureHostPresented={dragGestureHostActive}
-                />
-              )}
-              {canTogglePinnedWorkspaces ? (
-                <SidebarShowMoreLink
-                  expanded={pinnedWorkspacesExpanded}
-                  hiddenCount={hiddenPinnedWorkspaceCount}
-                  onPress={togglePinnedWorkspacesExpanded}
-                  testID="sidebar-pinned-show-more"
-                />
-              ) : null}
-            </SidebarSectionBody>
-          )}
-        </View>
-      ) : null}
+      {filterBar}
+      <StatusPinnedSection
+        pinnedCount={pinnedWorkspaces.length}
+        title={t("sidebar.pinned.title")}
+        collapsed={effectivePinnedCollapsed}
+        onToggleCollapsed={togglePinnedCollapsed}
+        leadingPinnedWorkspace={leadingPinnedWorkspace}
+        visiblePinnedWorkspaces={visiblePinnedWorkspaces}
+        canTogglePinnedWorkspaces={canTogglePinnedWorkspaces}
+        pinnedWorkspacesExpanded={pinnedWorkspacesExpanded}
+        hiddenPinnedWorkspaceCount={hiddenPinnedWorkspaceCount}
+        onTogglePinnedWorkspacesExpanded={togglePinnedWorkspacesExpanded}
+        hasActiveSearchQuery={isSearchActive}
+        renderPinnedWorkspaceRow={renderPinnedWorkspaceRow}
+        renderPinnedWorkspace={renderPinnedWorkspace}
+        onPinnedWorkspaceReorder={onPinnedWorkspaceReorder}
+        parentGestureRef={parentGestureRef}
+        dragGestureHostActive={dragGestureHostActive}
+      />
       <WorkspacesSectionHeader ruled={pinnedWorkspaces.length > 0} peek={workspacesPeek !== null} />
-      {workspacesCollapsed ? (
+      {effectiveWorkspacesCollapsed ? (
         workspacesPeekBody
       ) : (
         <SidebarSectionBody
@@ -405,10 +409,126 @@ export function SidebarStatusWorkspaceList({
   );
 }
 
+function StatusPinnedSection({
+  pinnedCount,
+  title,
+  collapsed,
+  onToggleCollapsed,
+  leadingPinnedWorkspace,
+  visiblePinnedWorkspaces,
+  canTogglePinnedWorkspaces,
+  pinnedWorkspacesExpanded,
+  hiddenPinnedWorkspaceCount,
+  onTogglePinnedWorkspacesExpanded,
+  hasActiveSearchQuery,
+  renderPinnedWorkspaceRow,
+  renderPinnedWorkspace,
+  onPinnedWorkspaceReorder,
+  parentGestureRef,
+  dragGestureHostActive,
+}: {
+  pinnedCount: number;
+  title: string;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  leadingPinnedWorkspace: SidebarWorkspaceEntry | null;
+  visiblePinnedWorkspaces: SidebarWorkspaceEntry[];
+  canTogglePinnedWorkspaces: boolean;
+  pinnedWorkspacesExpanded: boolean;
+  hiddenPinnedWorkspaceCount: number;
+  onTogglePinnedWorkspacesExpanded: () => void;
+  hasActiveSearchQuery: boolean;
+  renderPinnedWorkspaceRow: (workspace: SidebarWorkspaceEntry) => ReactNode;
+  renderPinnedWorkspace: (info: DraggableRenderItemInfo<SidebarWorkspaceEntry>) => ReactElement;
+  onPinnedWorkspaceReorder: (workspaces: SidebarWorkspaceEntry[], movedKey: string) => void;
+  parentGestureRef?: MutableRefObject<GestureType | undefined>;
+  dragGestureHostActive?: boolean;
+}) {
+  if (pinnedCount === 0) return null;
+  return (
+    <View testID="sidebar-pinned-section">
+      <SidebarSectionHeader
+        title={title}
+        collapsed={collapsed}
+        onToggle={onToggleCollapsed}
+        ruled={false}
+        peek={leadingPinnedWorkspace !== null}
+        testID="sidebar-pinned-section-header"
+      />
+      {collapsed && !leadingPinnedWorkspace ? null : (
+        <SidebarSectionBody first="row" last={canTogglePinnedWorkspaces ? "link" : "row"}>
+          {leadingPinnedWorkspace ? renderPinnedWorkspaceRow(leadingPinnedWorkspace) : null}
+          {collapsed ? null : (
+            <StatusPinnedWorkspaceRows
+              hasActiveSearchQuery={hasActiveSearchQuery}
+              visiblePinnedWorkspaces={visiblePinnedWorkspaces}
+              renderPinnedWorkspaceRow={renderPinnedWorkspaceRow}
+              renderPinnedWorkspace={renderPinnedWorkspace}
+              onPinnedWorkspaceReorder={onPinnedWorkspaceReorder}
+              parentGestureRef={parentGestureRef}
+              dragGestureHostActive={dragGestureHostActive}
+            />
+          )}
+          {canTogglePinnedWorkspaces ? (
+            <SidebarShowMoreLink
+              expanded={pinnedWorkspacesExpanded}
+              hiddenCount={hiddenPinnedWorkspaceCount}
+              onPress={onTogglePinnedWorkspacesExpanded}
+              testID="sidebar-pinned-show-more"
+            />
+          ) : null}
+        </SidebarSectionBody>
+      )}
+    </View>
+  );
+}
+
+function StatusPinnedWorkspaceRows({
+  hasActiveSearchQuery,
+  visiblePinnedWorkspaces,
+  renderPinnedWorkspaceRow,
+  renderPinnedWorkspace,
+  onPinnedWorkspaceReorder,
+  parentGestureRef,
+  dragGestureHostActive,
+}: {
+  hasActiveSearchQuery: boolean;
+  visiblePinnedWorkspaces: SidebarWorkspaceEntry[];
+  renderPinnedWorkspaceRow: (workspace: SidebarWorkspaceEntry) => ReactNode;
+  renderPinnedWorkspace: (info: DraggableRenderItemInfo<SidebarWorkspaceEntry>) => ReactElement;
+  onPinnedWorkspaceReorder: (workspaces: SidebarWorkspaceEntry[], movedKey: string) => void;
+  parentGestureRef?: MutableRefObject<GestureType | undefined>;
+  dragGestureHostActive?: boolean;
+}) {
+  if (hasActiveSearchQuery) {
+    return (
+      <View testID="sidebar-pinned-list">
+        {visiblePinnedWorkspaces.map((workspace) => renderPinnedWorkspaceRow(workspace))}
+      </View>
+    );
+  }
+  return (
+    <DraggableList
+      testID="sidebar-pinned-list"
+      data={visiblePinnedWorkspaces}
+      keyExtractor={statusWorkspaceKeyExtractor}
+      renderItem={renderPinnedWorkspace}
+      onDragEnd={onPinnedWorkspaceReorder}
+      scrollEnabled={false}
+      useDragHandle
+      nestable={platformIsNative}
+      simultaneousGestureRef={parentGestureRef}
+      gestureHostPresented={dragGestureHostActive}
+    />
+  );
+}
+
 function StatusGroupList({
   groups,
   collapsedWorkspaceGroupKeys,
   expandedGroupKeys,
+  hasActiveSearchQuery,
+  matchedAgentByWorkspaceKey,
   onToggleGroupWorkspacesExpanded,
   projectIconByProjectViewKey,
   shortcutIndex,
@@ -421,6 +541,8 @@ function StatusGroupList({
   groups: SidebarWorkspaceGroup[];
   collapsedWorkspaceGroupKeys: ReadonlySet<string>;
   expandedGroupKeys: ReadonlySet<string>;
+  hasActiveSearchQuery: boolean;
+  matchedAgentByWorkspaceKey: ReadonlyMap<string, CommandCenterWorkspaceAgent>;
   onToggleGroupWorkspacesExpanded: (groupKey: string) => void;
   projectIconByProjectViewKey: ReadonlyMap<string, string | null>;
   shortcutIndex: Map<string, number>;
@@ -436,8 +558,9 @@ function StatusGroupList({
         <StatusGroupRows
           key={group.key}
           group={group}
-          collapsed={collapsedWorkspaceGroupKeys.has(group.key)}
-          workspacesExpanded={expandedGroupKeys.has(group.key)}
+          collapsed={!hasActiveSearchQuery && collapsedWorkspaceGroupKeys.has(group.key)}
+          workspacesExpanded={hasActiveSearchQuery || expandedGroupKeys.has(group.key)}
+          matchedAgentByWorkspaceKey={matchedAgentByWorkspaceKey}
           onToggleWorkspacesExpanded={onToggleGroupWorkspacesExpanded}
           projectIconByProjectViewKey={projectIconByProjectViewKey}
           shortcutIndex={shortcutIndex}
@@ -461,6 +584,7 @@ function StatusGroupRows({
   group,
   collapsed: collapsedByHeader,
   workspacesExpanded,
+  matchedAgentByWorkspaceKey,
   onToggleWorkspacesExpanded,
   projectIconByProjectViewKey,
   shortcutIndex,
@@ -473,6 +597,7 @@ function StatusGroupRows({
   group: SidebarWorkspaceGroup;
   collapsed: boolean;
   workspacesExpanded: boolean;
+  matchedAgentByWorkspaceKey: ReadonlyMap<string, CommandCenterWorkspaceAgent>;
   onToggleWorkspacesExpanded: (groupKey: string) => void;
   projectIconByProjectViewKey: ReadonlyMap<string, string | null>;
   shortcutIndex: Map<string, number>;
@@ -519,6 +644,7 @@ function StatusGroupRows({
         canPin={supportsPinningByServerId.get(workspace.serverId) === true}
         onToggleWorkspacePin={onToggleWorkspacePin}
         onWorkspacePress={onWorkspacePress}
+        matchedAgent={matchedAgentByWorkspaceKey.get(workspace.workspaceKey) ?? null}
       />
     );
   }
@@ -660,6 +786,7 @@ const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
   showShortcutBadge,
   canPin,
   onToggleWorkspacePin,
+  matchedAgent = null,
   reserveIdleStatusIndicatorSpace = true,
   drag,
   isDragging = false,
@@ -673,6 +800,7 @@ const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
   showShortcutBadge: boolean;
   canPin: boolean;
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
+  matchedAgent?: CommandCenterWorkspaceAgent | null;
   reserveIdleStatusIndicatorSpace?: boolean;
   onWorkspacePress?: () => void;
   drag?: () => void;
@@ -686,8 +814,12 @@ const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
 
   const handlePress = useCallback(() => {
     if (!workspace.serverId) return;
+    if (matchedAgent) {
+      navigateToAgent({ serverId: workspace.serverId, agentId: matchedAgent.id });
+      return;
+    }
     navigateToWorkspace({ serverId: workspace.serverId, workspaceId: workspace.workspaceId });
-  }, [workspace.serverId, workspace.workspaceId]);
+  }, [matchedAgent, workspace.serverId, workspace.workspaceId]);
 
   return (
     <StatusWorkspaceRowWithMenu
@@ -700,6 +832,7 @@ const StatusWorkspaceRow = memo(function StatusWorkspaceRow({
       showShortcutBadge={showShortcutBadge}
       canPin={canPin}
       onToggleWorkspacePin={onToggleWorkspacePin}
+      matchedAgent={matchedAgent}
       reserveIdleStatusIndicatorSpace={reserveIdleStatusIndicatorSpace}
       onPress={handlePress}
       drag={drag}
@@ -719,6 +852,7 @@ function StatusWorkspaceRowWithMenu({
   showShortcutBadge,
   canPin,
   onToggleWorkspacePin,
+  matchedAgent = null,
   reserveIdleStatusIndicatorSpace = true,
   onPress,
   drag,
@@ -734,6 +868,7 @@ function StatusWorkspaceRowWithMenu({
   showShortcutBadge: boolean;
   canPin: boolean;
   onToggleWorkspacePin: ToggleSidebarWorkspacePin;
+  matchedAgent?: CommandCenterWorkspaceAgent | null;
   reserveIdleStatusIndicatorSpace?: boolean;
   onPress: () => void;
   drag?: () => void;
@@ -839,6 +974,7 @@ function StatusWorkspaceRowWithMenu({
         archiveShortcutKeys={selected ? archiveShortcutKeys : null}
         isPinned={isPinned}
         onTogglePin={onTogglePin}
+        matchedAgent={matchedAgent}
         reserveIdleStatusIndicatorSpace={reserveIdleStatusIndicatorSpace}
         drag={drag}
         isDragging={isDragging}
@@ -875,6 +1011,7 @@ interface StatusWorkspaceRowInnerProps {
   archiveShortcutKeys?: ShortcutKey[][] | null;
   isPinned?: boolean;
   onTogglePin?: () => void;
+  matchedAgent?: CommandCenterWorkspaceAgent | null;
   reserveIdleStatusIndicatorSpace?: boolean;
   drag?: () => void;
   isDragging?: boolean;
@@ -923,6 +1060,7 @@ function StatusWorkspaceRowInnerContent({
   archiveShortcutKeys,
   isPinned,
   onTogglePin,
+  matchedAgent = null,
   reserveIdleStatusIndicatorSpace = true,
   isDragging = false,
   dragHandleProps,
@@ -1073,6 +1211,7 @@ function StatusWorkspaceRowInnerContent({
                 isHovered={isHovered}
                 isLoading={false}
                 showArchiveIndicator={showArchiveIndicator}
+                matchedAgent={matchedAgent}
                 isSelectionMode={isSelectionMode}
                 isBulkSelected={isBulkSelected}
                 shortcutNumber={shortcutNumber}
