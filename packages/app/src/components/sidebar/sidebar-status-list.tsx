@@ -366,6 +366,9 @@ export function SidebarStatusWorkspaceList({
       {renderPinnedWorkspaceRow(workspacesPeek)}
     </SidebarSectionBody>
   ) : null;
+  const handleTogglePinnedCollapsed = useCallback(() => {
+    if (!isSearchActive) togglePinnedCollapsed();
+  }, [isSearchActive, togglePinnedCollapsed]);
   const content = (
     <>
       {filterBar}
@@ -373,7 +376,7 @@ export function SidebarStatusWorkspaceList({
         pinnedCount={pinnedWorkspaces.length}
         title={t("sidebar.pinned.title")}
         collapsed={effectivePinnedCollapsed}
-        onToggleCollapsed={togglePinnedCollapsed}
+        onToggleCollapsed={handleTogglePinnedCollapsed}
         leadingPinnedWorkspace={leadingPinnedWorkspace}
         visiblePinnedWorkspaces={visiblePinnedWorkspaces}
         canTogglePinnedWorkspaces={canTogglePinnedWorkspaces}
@@ -387,7 +390,11 @@ export function SidebarStatusWorkspaceList({
         parentGestureRef={parentGestureRef}
         dragGestureHostActive={dragGestureHostActive}
       />
-      <WorkspacesSectionHeader ruled={pinnedWorkspaces.length > 0} peek={workspacesPeek !== null} />
+      <WorkspacesSectionHeader
+        ruled={pinnedWorkspaces.length > 0}
+        peek={workspacesPeek !== null}
+        hasActiveSearchQuery={isSearchActive}
+      />
       {effectiveWorkspacesCollapsed ? (
         workspacesPeekBody
       ) : (
@@ -445,6 +452,7 @@ function StatusPinnedSection({
   dragGestureHostActive?: boolean;
 }) {
   if (pinnedCount === 0) return null;
+  const showPinnedShowMore = !hasActiveSearchQuery && canTogglePinnedWorkspaces;
   return (
     <View testID="sidebar-pinned-section">
       <SidebarSectionHeader
@@ -456,7 +464,7 @@ function StatusPinnedSection({
         testID="sidebar-pinned-section-header"
       />
       {collapsed && !leadingPinnedWorkspace ? null : (
-        <SidebarSectionBody first="row" last={canTogglePinnedWorkspaces ? "link" : "row"}>
+        <SidebarSectionBody first="row" last={showPinnedShowMore ? "link" : "row"}>
           {leadingPinnedWorkspace ? renderPinnedWorkspaceRow(leadingPinnedWorkspace) : null}
           {collapsed ? null : (
             <StatusPinnedWorkspaceRows
@@ -469,7 +477,7 @@ function StatusPinnedSection({
               dragGestureHostActive={dragGestureHostActive}
             />
           )}
-          {canTogglePinnedWorkspaces ? (
+          {showPinnedShowMore ? (
             <SidebarShowMoreLink
               expanded={pinnedWorkspacesExpanded}
               hiddenCount={hiddenPinnedWorkspaceCount}
@@ -560,6 +568,7 @@ function StatusGroupList({
           group={group}
           collapsed={!hasActiveSearchQuery && collapsedWorkspaceGroupKeys.has(group.key)}
           workspacesExpanded={hasActiveSearchQuery || expandedGroupKeys.has(group.key)}
+          hasActiveSearchQuery={hasActiveSearchQuery}
           matchedAgentByWorkspaceKey={matchedAgentByWorkspaceKey}
           onToggleWorkspacesExpanded={onToggleGroupWorkspacesExpanded}
           projectIconByProjectViewKey={projectIconByProjectViewKey}
@@ -584,6 +593,7 @@ function StatusGroupRows({
   group,
   collapsed: collapsedByHeader,
   workspacesExpanded,
+  hasActiveSearchQuery,
   matchedAgentByWorkspaceKey,
   onToggleWorkspacesExpanded,
   projectIconByProjectViewKey,
@@ -597,6 +607,7 @@ function StatusGroupRows({
   group: SidebarWorkspaceGroup;
   collapsed: boolean;
   workspacesExpanded: boolean;
+  hasActiveSearchQuery: boolean;
   matchedAgentByWorkspaceKey: ReadonlyMap<string, CommandCenterWorkspaceAgent>;
   onToggleWorkspacesExpanded: (groupKey: string) => void;
   projectIconByProjectViewKey: ReadonlyMap<string, string | null>;
@@ -661,6 +672,7 @@ function StatusGroupRows({
           group={group}
           leading={group.leading}
           collapsed={collapsed}
+          hasActiveSearchQuery={hasActiveSearchQuery}
           onExpand={groupReveal.expanding}
         />
       ) : null}
@@ -671,7 +683,7 @@ function StatusGroupRows({
         >
           {leadingWorkspace ? renderWorkspaceRow(leadingWorkspace) : null}
           {visibleWorkspaces.map(renderWorkspaceRow)}
-          {canToggleWorkspaces ? (
+          {!hasActiveSearchQuery && canToggleWorkspaces ? (
             <SidebarShowMoreLink
               expanded={workspacesExpanded}
               hiddenCount={hiddenWorkspaceCount}
@@ -711,11 +723,13 @@ function StatusGroupHeader({
   group,
   leading,
   collapsed,
+  hasActiveSearchQuery = false,
   onExpand,
 }: {
   group: SidebarWorkspaceGroup;
   leading: NonNullable<SidebarWorkspaceGroup["leading"]>;
   collapsed: boolean;
+  hasActiveSearchQuery?: boolean;
   onExpand: () => void;
 }) {
   const { t } = useTranslation();
@@ -724,9 +738,10 @@ function StatusGroupHeader({
     (state) => state.toggleWorkspaceGroupCollapsed,
   );
   const handlePress = useCallback(() => {
+    if (hasActiveSearchQuery) return;
     if (collapsed) onExpand();
     toggleWorkspaceGroupCollapsed(group.key);
-  }, [collapsed, group.key, onExpand, toggleWorkspaceGroupCollapsed]);
+  }, [collapsed, group.key, hasActiveSearchQuery, onExpand, toggleWorkspaceGroupCollapsed]);
   const handleHoverIn = useCallback(() => setIsHovered(true), []);
   const handleHoverOut = useCallback(() => setIsHovered(false), []);
   const rowStyle = useMemo(

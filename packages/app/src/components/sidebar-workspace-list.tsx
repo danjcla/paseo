@@ -187,7 +187,6 @@ const workspaceKeyExtractor = (workspace: SidebarWorkspacePlacement) => workspac
 const projectViewKeyExtractor = (project: SidebarProjectEntry) => project.viewKey;
 
 const EMPTY_MATCHED_AGENTS: ReadonlyMap<string, CommandCenterWorkspaceAgent> = new Map();
-function noopDrag(): void {}
 
 const WORKSPACE_STATUS_DOT_WIDTH = 14;
 const ThemedExternalLink = withUnistyles(ExternalLink);
@@ -284,7 +283,7 @@ interface ProjectHeaderRowProps {
   onWorktreeCreated?: (workspaceId: string) => void;
   shortcutNumber?: number | null;
   showShortcutBadge?: boolean;
-  drag: () => void;
+  drag?: () => void;
   isDragging: boolean;
   isArchiving?: boolean;
   menuController: ReturnType<typeof useContextMenu> | null;
@@ -1612,6 +1611,7 @@ function ProjectBlock({
   showShortcutBadges,
   shortcutIndexByWorkspaceKey,
   onToggleCollapsed,
+  hasActiveSearchQuery,
   workspacesExpanded,
   onToggleWorkspacesExpanded,
   onWorkspacePress,
@@ -1641,6 +1641,7 @@ function ProjectBlock({
   showShortcutBadges: boolean;
   shortcutIndexByWorkspaceKey: Map<string, number>;
   onToggleCollapsed: (projectViewKey: string) => void;
+  hasActiveSearchQuery: boolean;
   /** "Show more" on this project's workspaces, owned by the list so a drop's remount keeps it. */
   workspacesExpanded: boolean;
   onToggleWorkspacesExpanded: (projectViewKey: string) => void;
@@ -1655,7 +1656,7 @@ function ProjectBlock({
   dragGestureHostActive?: boolean;
   manualSort: boolean;
   onWorktreeCreated?: (workspaceId: string) => void;
-  drag: () => void;
+  drag?: () => void;
   isDragging: boolean;
   dragHandleProps?: DraggableListDragHandleProps;
   creatingWorkspaceIds: ReadonlySet<string>;
@@ -1831,7 +1832,7 @@ function ProjectBlock({
               {visibleWorkspaces.map((item) => renderWorkspaceRow(item))}
             </View>
           )}
-          {canToggleWorkspaces ? (
+          {!hasActiveSearchQuery && canToggleWorkspaces ? (
             <SidebarShowMoreLink
               expanded={workspacesExpanded}
               hiddenCount={hiddenWorkspaceCount}
@@ -1908,6 +1909,7 @@ function areProjectBlockPropsEqual(previous: ProjectBlockProps, next: ProjectBlo
     previous.onToggleWorkspacePin === next.onToggleWorkspacePin &&
     previous.matchedAgentByWorkspaceKey === next.matchedAgentByWorkspaceKey &&
     previous.onToggleCollapsed === next.onToggleCollapsed &&
+    previous.hasActiveSearchQuery === next.hasActiveSearchQuery &&
     previous.workspacesExpanded === next.workspacesExpanded &&
     previous.onToggleWorkspacesExpanded === next.onToggleWorkspacesExpanded &&
     previous.onWorkspacePress === next.onWorkspacePress &&
@@ -2569,11 +2571,21 @@ function ProjectModeList({
     );
   }, []);
 
+  const handleTogglePinnedCollapsed = useCallback(() => {
+    if (!hasActiveSearchQuery) togglePinnedCollapsed();
+  }, [hasActiveSearchQuery, togglePinnedCollapsed]);
+  const handleToggleProjectCollapsed = useCallback(
+    (projectViewKey: string) => {
+      if (!hasActiveSearchQuery) onToggleProjectCollapsed(projectViewKey);
+    },
+    [hasActiveSearchQuery, onToggleProjectCollapsed],
+  );
+
   const renderProjectBlock = useCallback(
     (
       item: SidebarProjectEntry,
       dragState: {
-        drag: () => void;
+        drag?: () => void;
         isDragging: boolean;
         dragHandleProps?: DraggableRenderItemInfo<SidebarProjectEntry>["dragHandleProps"];
       },
@@ -2589,7 +2601,8 @@ function ProjectModeList({
           selectionEnabled={selectionEnabled}
           showShortcutBadges={showShortcutBadges}
           shortcutIndexByWorkspaceKey={shortcutIndexByWorkspaceKey}
-          onToggleCollapsed={onToggleProjectCollapsed}
+          onToggleCollapsed={handleToggleProjectCollapsed}
+          hasActiveSearchQuery={hasActiveSearchQuery}
           workspacesExpanded={hasActiveSearchQuery || expandedProjectKeys.has(item.viewKey)}
           onToggleWorkspacesExpanded={toggleProjectWorkspacesExpanded}
           onWorkspacePress={onWorkspacePress}
@@ -2629,7 +2642,7 @@ function ProjectModeList({
       supportsPinningByServerId,
       onToggleWorkspacePin,
       onWorkspacePress,
-      onToggleProjectCollapsed,
+      handleToggleProjectCollapsed,
       projectIconByProjectViewKey,
       selectionEnabled,
       shortcutIndexByWorkspaceKey,
@@ -2753,49 +2766,34 @@ function ProjectModeList({
   ) : (
     <SidebarSectionBody first={workspacesFirstItem}>{workspacesBody}</SidebarSectionBody>
   );
-  const pinnedListBody = (
-    <ProjectModePinnedRows
-      hasActiveSearchQuery={hasActiveSearchQuery}
-      visiblePinnedChats={visiblePinnedChats}
-      renderLabelledRow={renderLabelledRow}
-      renderPinnedChat={renderPinnedChat}
-      onPinnedWorkspaceReorder={onPinnedWorkspaceReorder}
-      activeWorkspaceSelection={activeWorkspaceSelection}
-      parentGestureRef={parentGestureRef}
-      dragGestureHostActive={dragGestureHostActive}
-    />
-  );
   const content = (
     <>
       {filterBar}
-      {pinnedChats.length > 0 ? (
-        <View testID="sidebar-pinned-section">
-          <SidebarSectionHeader
-            title={t("sidebar.pinned.title")}
-            collapsed={effectivePinnedCollapsed}
-            onToggle={togglePinnedCollapsed}
-            ruled={false}
-            peek={leadingPinnedChat !== null}
-            testID="sidebar-pinned-section-header"
-          />
-          {effectivePinnedCollapsed && !leadingPinnedChat ? null : (
-            <SidebarSectionBody first="row" last={canTogglePinnedChats ? "link" : "row"}>
-              {leadingPinnedChat ? renderLabelledRow(leadingPinnedChat) : null}
-              {effectivePinnedCollapsed ? null : pinnedListBody}
-              {canTogglePinnedChats ? (
-                <SidebarShowMoreLink
-                  expanded={pinnedChatsExpanded}
-                  hiddenCount={hiddenPinnedChatCount}
-                  onPress={togglePinnedChatsExpanded}
-                  testID="sidebar-pinned-show-more"
-                />
-              ) : null}
-            </SidebarSectionBody>
-          )}
-        </View>
-      ) : null}
+      <ProjectModePinnedSection
+        pinnedCount={pinnedChats.length}
+        title={t("sidebar.pinned.title")}
+        collapsed={effectivePinnedCollapsed}
+        onToggleCollapsed={handleTogglePinnedCollapsed}
+        leadingPinnedChat={leadingPinnedChat}
+        visiblePinnedChats={visiblePinnedChats}
+        canTogglePinnedChats={canTogglePinnedChats}
+        pinnedChatsExpanded={pinnedChatsExpanded}
+        hiddenPinnedChatCount={hiddenPinnedChatCount}
+        onTogglePinnedChatsExpanded={togglePinnedChatsExpanded}
+        hasActiveSearchQuery={hasActiveSearchQuery}
+        renderLabelledRow={renderLabelledRow}
+        renderPinnedChat={renderPinnedChat}
+        onPinnedWorkspaceReorder={onPinnedWorkspaceReorder}
+        activeWorkspaceSelection={activeWorkspaceSelection}
+        parentGestureRef={parentGestureRef}
+        dragGestureHostActive={dragGestureHostActive}
+      />
       {showWorkspacesHeader ? (
-        <WorkspacesSectionHeader ruled={pinnedChats.length > 0} peek={workspacesPeek !== null} />
+        <WorkspacesSectionHeader
+          ruled={pinnedChats.length > 0}
+          peek={workspacesPeek !== null}
+          hasActiveSearchQuery={hasActiveSearchQuery}
+        />
       ) : null}
       {showWorkspacesHeader ? workspacesSectionBody : workspacesBody}
     </>
@@ -2806,6 +2804,84 @@ function ProjectModeList({
       <SidebarListScroll leading={leading} testID="sidebar-project-workspace-list-scroll">
         {content}
       </SidebarListScroll>
+    </View>
+  );
+}
+
+function ProjectModePinnedSection({
+  pinnedCount,
+  title,
+  collapsed,
+  onToggleCollapsed,
+  leadingPinnedChat,
+  visiblePinnedChats,
+  canTogglePinnedChats,
+  pinnedChatsExpanded,
+  hiddenPinnedChatCount,
+  onTogglePinnedChatsExpanded,
+  hasActiveSearchQuery,
+  renderLabelledRow,
+  renderPinnedChat,
+  onPinnedWorkspaceReorder,
+  activeWorkspaceSelection,
+  parentGestureRef,
+  dragGestureHostActive,
+}: {
+  pinnedCount: number;
+  title: string;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  leadingPinnedChat: SidebarWorkspacePlacement | null;
+  visiblePinnedChats: SidebarWorkspacePlacement[];
+  canTogglePinnedChats: boolean;
+  pinnedChatsExpanded: boolean;
+  hiddenPinnedChatCount: number;
+  onTogglePinnedChatsExpanded: () => void;
+  hasActiveSearchQuery: boolean;
+  renderLabelledRow: (workspace: SidebarWorkspacePlacement) => ReactElement;
+  renderPinnedChat: (info: DraggableRenderItemInfo<SidebarWorkspacePlacement>) => ReactElement;
+  onPinnedWorkspaceReorder: (workspaces: SidebarWorkspacePlacement[], movedKey: string) => void;
+  activeWorkspaceSelection: ActiveWorkspaceSelection | null;
+  parentGestureRef?: MutableRefObject<GestureType | undefined>;
+  dragGestureHostActive?: boolean;
+}) {
+  if (pinnedCount === 0) return null;
+  const showPinnedShowMore = !hasActiveSearchQuery && canTogglePinnedChats;
+  return (
+    <View testID="sidebar-pinned-section">
+      <SidebarSectionHeader
+        title={title}
+        collapsed={collapsed}
+        onToggle={onToggleCollapsed}
+        ruled={false}
+        peek={leadingPinnedChat !== null}
+        testID="sidebar-pinned-section-header"
+      />
+      {collapsed && !leadingPinnedChat ? null : (
+        <SidebarSectionBody first="row" last={showPinnedShowMore ? "link" : "row"}>
+          {leadingPinnedChat ? renderLabelledRow(leadingPinnedChat) : null}
+          {collapsed ? null : (
+            <ProjectModePinnedRows
+              hasActiveSearchQuery={hasActiveSearchQuery}
+              visiblePinnedChats={visiblePinnedChats}
+              renderLabelledRow={renderLabelledRow}
+              renderPinnedChat={renderPinnedChat}
+              onPinnedWorkspaceReorder={onPinnedWorkspaceReorder}
+              activeWorkspaceSelection={activeWorkspaceSelection}
+              parentGestureRef={parentGestureRef}
+              dragGestureHostActive={dragGestureHostActive}
+            />
+          )}
+          {showPinnedShowMore ? (
+            <SidebarShowMoreLink
+              expanded={pinnedChatsExpanded}
+              hiddenCount={hiddenPinnedChatCount}
+              onPress={onTogglePinnedChatsExpanded}
+              testID="sidebar-pinned-show-more"
+            />
+          ) : null}
+        </SidebarSectionBody>
+      )}
     </View>
   );
 }
@@ -2825,7 +2901,7 @@ function ProjectModeProjectRows({
   renderProjectBlock: (
     item: SidebarProjectEntry,
     dragState: {
-      drag: () => void;
+      drag?: () => void;
       isDragging: boolean;
       dragHandleProps?: DraggableRenderItemInfo<SidebarProjectEntry>["dragHandleProps"];
     },
@@ -2839,9 +2915,7 @@ function ProjectModeProjectRows({
   if (hasActiveSearchQuery) {
     return (
       <View testID="sidebar-project-list" style={styles.projectListContainer}>
-        {unpinnedProjects.map((project) =>
-          renderProjectBlock(project, { drag: noopDrag, isDragging: false }),
-        )}
+        {unpinnedProjects.map((project) => renderProjectBlock(project, { isDragging: false }))}
       </View>
     );
   }

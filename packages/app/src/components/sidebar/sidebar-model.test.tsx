@@ -442,4 +442,44 @@ describe("sidebar model", () => {
       false,
     );
   });
+
+  it("does not subscribe to HostRuntimeStore.subscribeAll via useAggregatedAgents until a search query is active", () => {
+    act(() => {
+      seedTwoProjects();
+    });
+
+    const subscribeAllSpy = vi.spyOn(getHostRuntimeStore(), "subscribeAll");
+    try {
+      const inactive = renderHook(() => useSidebarListModel(), {
+        wrapper: ({ children }) => <Provider active={false}>{children}</Provider>,
+      });
+      const inactiveCalls = subscribeAllSpy.mock.calls.length;
+      inactive.unmount();
+
+      subscribeAllSpy.mockClear();
+      const active = renderHook(() => useSidebarListModel(), {
+        wrapper: ({ children }) => <Provider active>{children}</Provider>,
+      });
+      const baselineActiveCalls = subscribeAllSpy.mock.calls.length;
+
+      // Neither active nor inactive mounts register an extra subscribeAll listener while searchQuery is empty.
+      expect(inactiveCalls).toBe(0);
+
+      // Activating search subscribes useAggregatedAgents to runtime updates.
+      act(() => {
+        useSidebarViewStore.getState().setSearchQuery("Project 1");
+      });
+      expect(subscribeAllSpy.mock.calls.length).toBeGreaterThan(baselineActiveCalls);
+
+      // Clearing search returns without registering further listeners.
+      const callsAfterSearch = subscribeAllSpy.mock.calls.length;
+      act(() => {
+        useSidebarViewStore.getState().clearSearchQuery();
+      });
+      expect(subscribeAllSpy.mock.calls.length).toBe(callsAfterSearch);
+      active.unmount();
+    } finally {
+      subscribeAllSpy.mockRestore();
+    }
+  });
 });

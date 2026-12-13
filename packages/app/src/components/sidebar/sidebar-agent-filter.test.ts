@@ -245,6 +245,62 @@ describe("sidebar agent filter", () => {
         query: "fae",
       }).workspaces,
     ).toEqual([]);
+
+    // Non-ID text queries never match untitled agents (even provider names or "untitled").
+    for (const nonIdQuery of ["untitled", "claude", "agent"]) {
+      expect(
+        filterWorkspacesByQuery({
+          workspaces: [ws],
+          agents: [untitled],
+          query: nonIdQuery,
+        }).workspaces,
+        nonIdQuery,
+      ).toEqual([]);
+    }
+  });
+
+  it("picks the best-matching agent in a multi-agent workspace by match class then recency", () => {
+    const ws = makeWorkspace({ workspaceId: "ws-multi", name: "Core workspace" });
+    const olderExactPrefix = makeAgent({
+      id: "ag-prefix",
+      workspaceId: "ws-multi",
+      title: "Deploy pipeline",
+      lastActivityAt: new Date("2026-12-10T10:00:00.000Z"),
+    });
+    const newerSubstring = makeAgent({
+      id: "ag-substring",
+      workspaceId: "ws-multi",
+      title: "Fix redeploy hook",
+      lastActivityAt: new Date("2026-12-10T14:00:00.000Z"),
+    });
+
+    // Closer match class (prefix "Deploy") beats newer substring ("redeploy").
+    const classResult = filterWorkspacesByQuery({
+      workspaces: [ws],
+      agents: [olderExactPrefix, newerSubstring],
+      query: "deploy",
+    });
+    expect(classResult.matchedAgentByWorkspaceKey.get("srv-1:ws-multi")?.id).toBe("ag-prefix");
+
+    // Same match class: newer lastActivityAt wins.
+    const olderSameClass = makeAgent({
+      id: "ag-old",
+      workspaceId: "ws-multi",
+      title: "Audit auth tokens",
+      lastActivityAt: new Date("2026-12-10T09:00:00.000Z"),
+    });
+    const newerSameClass = makeAgent({
+      id: "ag-new",
+      workspaceId: "ws-multi",
+      title: "Audit auth sessions",
+      lastActivityAt: new Date("2026-12-10T15:00:00.000Z"),
+    });
+    const recencyResult = filterWorkspacesByQuery({
+      workspaces: [ws],
+      agents: [olderSameClass, newerSameClass],
+      query: "audit auth",
+    });
+    expect(recencyResult.matchedAgentByWorkspaceKey.get("srv-1:ws-multi")?.id).toBe("ag-new");
   });
 
   it("orders matching projects and workspaces by rank with stable tie-breaking", () => {

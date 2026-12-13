@@ -341,6 +341,14 @@ describe("sidebar view store", () => {
     expect(useSidebarViewStore.getState().searchQuery).toBe("");
     expect(useSidebarViewStore.getState().hostFilters).toEqual(["host-a"]);
   });
+
+  it("omits searchQuery from the persisted state slice", () => {
+    useSidebarViewStore.getState().setSearchQuery("ephemeral-query");
+    const partialize = useSidebarViewStore.persist.getOptions().partialize;
+    expect(partialize).toBeDefined();
+    const persisted = partialize!(useSidebarViewStore.getState()) as Record<string, unknown>;
+    expect(persisted).not.toHaveProperty("searchQuery");
+  });
 });
 
 it("defaults to Created and persists the Last prompt choice across migration", () => {
