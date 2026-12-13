@@ -257,6 +257,9 @@ describe("desktop packaging", () => {
     interface MacSignOptions {
       app: string;
       platform: string;
+      identity?: string;
+      keychain?: string;
+      identityValidation?: boolean;
       optionsForFile?: (filePath: string) => Record<string, unknown>;
     }
 
@@ -269,10 +272,34 @@ describe("desktop packaging", () => {
         sleep?: (ms: number) => Promise<void>;
         maxAttempts?: number;
         baseDelayMs?: number;
+        env?: Record<string, string | undefined>;
       }) => (opts: MacSignOptions) => Promise<void>;
     };
 
     expect(macSign.default).toBe(macSign.sign);
+
+    const selfSignAppEntitlements = parseBooleanEntitlementKeys(
+      join(packageRoot, "build", "entitlements.mac.selfsign.plist"),
+    );
+    const selfSignInheritEntitlements = parseBooleanEntitlementKeys(
+      join(packageRoot, "build", "entitlements.mac.selfsign.inherit.plist"),
+    );
+    expect(selfSignAppEntitlements).toEqual([
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.disable-library-validation",
+      "com.apple.security.device.audio-input",
+    ]);
+    expect(selfSignAppEntitlements).not.toContain(
+      "com.apple.security.cs.allow-unsigned-executable-memory",
+    );
+    expect(selfSignInheritEntitlements).toEqual([
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.disable-library-validation",
+    ]);
+    expect(selfSignInheritEntitlements).not.toContain(
+      "com.apple.security.cs.allow-unsigned-executable-memory",
+    );
+    expect(selfSignInheritEntitlements).not.toContain("com.apple.security.device.audio-input");
 
     const appPath = "/tmp/release/mac-arm64/Paseo.app";
     const appPlist = join(packageRoot, "build", "entitlements.mac.plist");
@@ -293,6 +320,7 @@ describe("desktop packaging", () => {
       },
       maxAttempts: 4,
       baseDelayMs: 100,
+      env: {},
     });
 
     await signMacApp({
@@ -362,8 +390,36 @@ describe("desktop packaging", () => {
       signAsync: async (opts) => {
         masReceived.push(opts);
       },
+      env: {
+        PASEO_MAC_SIGN_IDENTITY: "AABBCCDD00112233445566778899AABBCCDDEEFF",
+        PASEO_MAC_SIGN_KEYCHAIN: "/tmp/fork-selfsign.keychain-db",
+      },
     })(masOpts);
     expect(masReceived).toEqual([masOpts]);
+
+    const explicitReceived: MacSignOptions[] = [];
+    await macSign.createMacSigner({
+      signAsync: async (opts) => {
+        explicitReceived.push(opts);
+      },
+      env: {
+        PASEO_MAC_SIGN_IDENTITY: "AABBCCDD00112233445566778899AABBCCDDEEFF",
+        PASEO_MAC_SIGN_KEYCHAIN: "/tmp/fork-selfsign.keychain-db",
+      },
+    })({
+      app: appPath,
+      platform: "darwin",
+      optionsForFile: () => ({ entitlements: appPlist, hardenedRuntime: true }),
+    });
+    expect(explicitReceived).toHaveLength(1);
+    expect(explicitReceived[0]?.identity).toBe("AABBCCDD00112233445566778899AABBCCDDEEFF");
+    expect(explicitReceived[0]?.keychain).toBe("/tmp/fork-selfsign.keychain-db");
+    expect(explicitReceived[0]?.identityValidation).toBe(false);
+    expect(
+      explicitReceived[0]?.optionsForFile?.(
+        posix.join(appPath, "Contents/Frameworks/Paseo Helper (Plugin).app"),
+      ).entitlements,
+    ).toBe(macSign.PLUGIN_HELPER_ENTITLEMENTS_PATH);
   });
 
   it("verifies signed macOS entitlements and live ad-hoc addon dlopen behavior in packaged smoke", () => {
@@ -373,6 +429,7 @@ describe("desktop packaging", () => {
         deps?: {
           platform?: NodeJS.Platform;
           arch?: string;
+          allowSelfSigned?: boolean;
           log?: (message: string) => void;
           spawnSync?: (
             command: string,
@@ -565,6 +622,74 @@ describe("desktop packaging", () => {
         smoke.assertDarwinSigningAndLibraryValidation(appPath, {
           platform: "darwin",
           arch: "arm64",
+          log: () => {},
+          spawnSync: createFakeSpawn({ entitlementsOverride: badEntitlements }),
+        }),
+      ).toThrow(/Unexpected macOS entitlements on Paseo\.app/);
+
+      // Self-signed fork builds keep Hardened Runtime and plugin isolation while disabling
+      // Library Validation because self-signed certificates carry no Apple Team ID.
+      const selfSignEntitlementsByPath = new Map<string, string>([
+        [
+          appPath,
+          readFileSync(join(packageRoot, "build", "entitlements.mac.selfsign.plist"), "utf8"),
+        ],
+        [
+          join(appPath, "Contents", "Frameworks", "Paseo Helper.app"),
+          readFileSync(
+            join(packageRoot, "build", "entitlements.mac.selfsign.inherit.plist"),
+            "utf8",
+          ),
+        ],
+        [
+          join(appPath, "Contents", "Frameworks", "Paseo Helper (GPU).app"),
+          readFileSync(
+            join(packageRoot, "build", "entitlements.mac.selfsign.inherit.plist"),
+            "utf8",
+          ),
+        ],
+        [
+          join(appPath, "Contents", "Frameworks", "Paseo Helper (Renderer).app"),
+          readFileSync(
+            join(packageRoot, "build", "entitlements.mac.selfsign.inherit.plist"),
+            "utf8",
+          ),
+        ],
+        [
+          join(appPath, "Contents", "Frameworks", "Paseo Helper (Plugin).app"),
+          readFileSync(join(packageRoot, "build", "entitlements.mac.plugin.plist"), "utf8"),
+        ],
+      ]);
+      const selfSignLogs: string[] = [];
+      smoke.assertDarwinSigningAndLibraryValidation(appPath, {
+        platform: "darwin",
+        arch: "arm64",
+        allowSelfSigned: true,
+        log: (message) => selfSignLogs.push(message),
+        spawnSync: createFakeSpawn({
+          entitlementsOverride: selfSignEntitlementsByPath,
+          genericHelperResult: addonLoadedResult,
+          sipEnabled: true,
+        }),
+      });
+      expect(selfSignLogs.some((line) => line.includes("self-signed build"))).toBe(true);
+      expect(() =>
+        smoke.assertDarwinSigningAndLibraryValidation(appPath, {
+          platform: "darwin",
+          arch: "arm64",
+          allowSelfSigned: true,
+          log: () => {},
+          spawnSync: createFakeSpawn({
+            entitlementsOverride: selfSignEntitlementsByPath,
+            missingRuntimeFlagFor: appPath,
+          }),
+        }),
+      ).toThrow(/Expected Hardened Runtime flag on Paseo\.app/);
+      expect(() =>
+        smoke.assertDarwinSigningAndLibraryValidation(appPath, {
+          platform: "darwin",
+          arch: "arm64",
+          allowSelfSigned: true,
           log: () => {},
           spawnSync: createFakeSpawn({ entitlementsOverride: badEntitlements }),
         }),

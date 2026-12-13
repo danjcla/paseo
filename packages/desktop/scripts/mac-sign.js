@@ -45,13 +45,24 @@ function createMacSigner(deps = {}) {
   const maxAttempts = deps.maxAttempts ?? SIGN_RETRY_ATTEMPTS;
   const baseDelayMs = deps.baseDelayMs ?? SIGN_RETRY_BASE_DELAY_MS;
   const pluginEntitlementsPath = deps.pluginEntitlementsPath ?? PLUGIN_HELPER_ENTITLEMENTS_PATH;
+  const env = deps.env ?? process.env;
 
   return async function signMacApp(opts) {
+    const explicitIdentity = env.PASEO_MAC_SIGN_IDENTITY?.trim();
+    const explicitKeychain = env.PASEO_MAC_SIGN_KEYCHAIN?.trim();
+    const explicitSignOverrides = explicitIdentity
+      ? {
+          identity: explicitIdentity,
+          identityValidation: false,
+          ...(explicitKeychain ? { keychain: explicitKeychain } : {}),
+        }
+      : {};
     const signOptions =
       opts.platform === "mas"
         ? opts
         : {
             ...opts,
+            ...explicitSignOverrides,
             optionsForFile: (filePath) => {
               const base = opts.optionsForFile ? opts.optionsForFile(filePath) : {};
               if (!isPluginHelperPath(filePath, opts.app)) {

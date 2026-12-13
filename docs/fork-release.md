@@ -14,28 +14,42 @@ Set up before the first tag:
 - Keep the tag-only `android-release` environment with a required reviewer and
   the existing escrowed Android signing key/certificate pin.
 - Create a tag-only `macos-fork-release` environment with a required reviewer.
-  Store the base64 Apple Development PKCS#12 as `MACOS_FORK_CERTIFICATE` and
-  its password as `MACOS_FORK_CERTIFICATE_PASSWORD` in that environment. Keep
-  both names exclusive to the environment. Set its `MACOS_FORK_TEAM_ID`
-  variable to the signing team. Require approval for the exact tagged commit
-  before granting credentials.
+  Store the base64 self-signed PKCS#12 (`openssl -legacy` PBE for macOS
+  `security import`) as `MACOS_FORK_SELFSIGN_CERTIFICATE` and its password as
+  `MACOS_FORK_SELFSIGN_CERTIFICATE_PASSWORD` in that environment. Keep both
+  names exclusive to the environment. No Apple ID, Developer ID, App Store
+  Connect API key, or `MACOS_FORK_TEAM_ID` variable is required. Require
+  approval for the exact tagged commit before granting credentials.
 - Verify app trust and upgrade behavior before changing the signing identity.
 
 The canonical release contains the production-signed Android APK, an Apple Silicon
 (macOS 13+) ZIP, `SHA256SUMS`, and `fork-release-manifest.json`. The Mac ZIP is
-Apple Development signed and unnotarized. CI verifies its architecture, bundle
-identity, version, Apple Development authority, signing team, and packaged launch.
-The extracted app must contain a regular `disable-app-updates` marker and no
-`app-update.yml`. Both installers must match the protected tag, commit and current
-run attempt. The finalizer verifies bytes in the draft, checks the tag before
-publishing, and verifies the public downloads. Beta tags publish as prereleases.
-By default the Mac build must pass before either installer publishes.
+self-signed (`CN=Paseo Fork Self-Signed Code Signing (frdminc)`, SHA-256
+`B5:3E:57:77:2E:74:ED:9B:7F:5D:EA:0A:EC:6B:95:BB:35:10:6F:3C:FC:B3:CD:15:F8:B0:00:5D:0F:C0:5E:DA`)
+with Hardened Runtime enabled and `notarize: false`. Because self-signed
+certificates carry no Apple Team ID (`TeamIdentifier=not set`), macOS Library
+Validation under SIP rejects even same-cert frameworks unless disabled, so the
+self-signed fork build uses `packages/desktop/build/entitlements.mac.selfsign*.plist`
+(adding `com.apple.security.cs.disable-library-validation` while keeping
+`allow-unsigned-executable-memory` scoped to `Helper (Plugin).app` and upstream
+Apple-signed entitlement plists untouched). CI imports the `.p12` into a
+disposable keychain, pins the imported certificate's SHA-256 and CN, cleans up
+the keychain on exit, and verifies architecture, bundle identity, version,
+`codesign --verify --deep --strict`, Hardened Runtime, extracted leaf
+certificate SHA-256, regular `disable-app-updates` marker, absence of
+`app-update.yml`, and packaged launch (`--allow-self-signed`). Both installers
+must match the protected tag, commit and current run attempt. The finalizer
+verifies bytes in the draft, checks the tag before publishing, and verifies the
+public downloads. Beta tags publish as prereleases. By default the Mac build
+must pass before either installer publishes.
 
 For self-use, verify `SHA256SUMS` before extracting the ZIP and check the app's
-signature and team before opening it. Gatekeeper may block the first launch of
-this unnotarized app. If you trust the verified download, use **Open Anyway** in
-**System Settings → Privacy & Security** if macOS offers it. Install future fork
-updates manually. [Apple's instructions for opening apps](https://support.apple.com/en-us/102445).
+signature (`codesign --verify --deep --strict`) and leaf certificate SHA-256
+fingerprint before opening it. Gatekeeper blocks quarantined launches of this
+self-signed, unnotarized app. After verifying the download, clear the quarantine
+extended attribute (`xattr -dr com.apple.quarantine /Applications/Paseo.app`) or
+trust the certificate per host before opening. Install future fork updates
+manually.
 
 For an Android-only release, set the repository variable `FORK_RELEASE_MACOS=skip`
 before pushing the release tag. The workflow skips the macOS build and publishes

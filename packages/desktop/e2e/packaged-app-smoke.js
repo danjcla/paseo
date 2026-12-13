@@ -379,27 +379,37 @@ function readDarwinSipStatus(runSync) {
   return { enabled: !disabled, raw: raw || `<exit ${result.status}>` };
 }
 
-function assertDarwinBundleEntitlements(appPath, { runSync, log }) {
+function assertDarwinBundleEntitlements(appPath, { runSync, log, allowSelfSigned = false }) {
+  const mainExpectedKeys = allowSelfSigned
+    ? [
+        "com.apple.security.cs.allow-jit",
+        "com.apple.security.cs.disable-library-validation",
+        "com.apple.security.device.audio-input",
+      ]
+    : ["com.apple.security.cs.allow-jit", "com.apple.security.device.audio-input"];
+  const inheritExpectedKeys = allowSelfSigned
+    ? ["com.apple.security.cs.allow-jit", "com.apple.security.cs.disable-library-validation"]
+    : ["com.apple.security.cs.allow-jit"];
   const expectedBundles = [
     {
       label: `${EXECUTABLE_NAME}.app`,
       bundlePath: appPath,
-      expectedKeys: ["com.apple.security.cs.allow-jit", "com.apple.security.device.audio-input"],
+      expectedKeys: mainExpectedKeys,
     },
     {
       label: `${EXECUTABLE_NAME} Helper.app`,
       bundlePath: getMacHelperBundlePath(appPath, ""),
-      expectedKeys: ["com.apple.security.cs.allow-jit"],
+      expectedKeys: inheritExpectedKeys,
     },
     {
       label: `${EXECUTABLE_NAME} Helper (GPU).app`,
       bundlePath: getMacHelperBundlePath(appPath, " (GPU)"),
-      expectedKeys: ["com.apple.security.cs.allow-jit"],
+      expectedKeys: inheritExpectedKeys,
     },
     {
       label: `${EXECUTABLE_NAME} Helper (Renderer).app`,
       bundlePath: getMacHelperBundlePath(appPath, " (Renderer)"),
-      expectedKeys: ["com.apple.security.cs.allow-jit"],
+      expectedKeys: inheritExpectedKeys,
     },
     {
       label: `${EXECUTABLE_NAME} Helper (Plugin).app`,
@@ -438,7 +448,52 @@ function runSyncChecked(runSync, command, args, options) {
   return result;
 }
 
-function assertDarwinAdhocAddonLibraryValidation(appPath, { runSync, arch, log, findAddon }) {
+function assertDarwinGenericHelperRejectsAdhocAddon({
+  genericHelperExecutable,
+  dlopenScript,
+  tempAddonPath,
+  execOptions,
+  runSync,
+  log,
+}) {
+  const sip = readDarwinSipStatus(runSync);
+  const genericLoad = runSyncChecked(
+    runSync,
+    genericHelperExecutable,
+    ["-e", dlopenScript, tempAddonPath],
+    execOptions,
+  );
+  const genericOutput = `${genericLoad.stderr ?? ""}\n${genericLoad.stdout ?? ""}`.trim();
+  const rejectedByLibraryValidation =
+    genericLoad.status !== 0 && DARWIN_LIBRARY_VALIDATION_ERROR_PATTERN.test(genericOutput);
+
+  if (rejectedByLibraryValidation) {
+    const rejectionSummary =
+      genericOutput.split(/\r?\n/).find((line) => line.trim().length > 0) ?? "";
+    log(
+      `Packaged desktop smoke: generic Helper rejected ad-hoc-signed pty.node under Library Validation (code ${genericLoad.status}): ${rejectionSummary.slice(0, 300)}`,
+    );
+    return;
+  }
+
+  if (!sip.enabled && genericLoad.status === 0) {
+    log(
+      `Packaged desktop smoke: generic Helper loaded ad-hoc-signed pty.node because host SIP is disabled (${sip.raw}); Hardened Runtime flag and entitlements were verified via codesign`,
+    );
+    return;
+  }
+
+  throw new Error(
+    `Expected generic Helper to reject ad-hoc-signed addon ${tempAddonPath} under Library Validation (SIP status: ${sip.raw}), got code ${genericLoad.status}.\nOutput:\n${
+      genericOutput || "<empty>"
+    }`,
+  );
+}
+
+function assertDarwinAdhocAddonLibraryValidation(
+  appPath,
+  { runSync, arch, log, findAddon, allowSelfSigned = false },
+) {
   const pluginHelperExecutable = getMacHelperExecutablePath(appPath, " (Plugin)");
   const genericHelperExecutable = getMacHelperExecutablePath(appPath, "");
   assertExecutable(pluginHelperExecutable, "Packaged Plugin Helper executable");
@@ -490,38 +545,21 @@ function assertDarwinAdhocAddonLibraryValidation(appPath, { runSync, arch, log, 
       `Packaged desktop smoke: Helper (Plugin) loaded ad-hoc-signed pty.node (exports: ${pluginStdout})`,
     );
 
-    const sip = readDarwinSipStatus(runSync);
-    const genericLoad = runSyncChecked(
-      runSync,
+    if (allowSelfSigned) {
+      log(
+        "Packaged desktop smoke: skipping generic Helper Library Validation rejection check for self-signed build (no Apple Team ID; disable-library-validation verified via entitlements)",
+      );
+      return;
+    }
+
+    assertDarwinGenericHelperRejectsAdhocAddon({
       genericHelperExecutable,
-      ["-e", dlopenScript, tempAddonPath],
+      dlopenScript,
+      tempAddonPath,
       execOptions,
-    );
-    const genericOutput = `${genericLoad.stderr ?? ""}\n${genericLoad.stdout ?? ""}`.trim();
-    const rejectedByLibraryValidation =
-      genericLoad.status !== 0 && DARWIN_LIBRARY_VALIDATION_ERROR_PATTERN.test(genericOutput);
-
-    if (rejectedByLibraryValidation) {
-      const rejectionSummary =
-        genericOutput.split(/\r?\n/).find((line) => line.trim().length > 0) ?? "";
-      log(
-        `Packaged desktop smoke: generic Helper rejected ad-hoc-signed pty.node under Library Validation (code ${genericLoad.status}): ${rejectionSummary.slice(0, 300)}`,
-      );
-      return;
-    }
-
-    if (!sip.enabled && genericLoad.status === 0) {
-      log(
-        `Packaged desktop smoke: generic Helper loaded ad-hoc-signed pty.node because host SIP is disabled (${sip.raw}); Hardened Runtime flag and entitlements were verified via codesign`,
-      );
-      return;
-    }
-
-    throw new Error(
-      `Expected generic Helper to reject ad-hoc-signed addon ${tempAddonPath} under Library Validation (SIP status: ${sip.raw}), got code ${genericLoad.status}.\nOutput:\n${
-        genericOutput || "<empty>"
-      }`,
-    );
+      runSync,
+      log,
+    });
   } finally {
     fs.rmSync(addonTempDir, { recursive: true, force: true });
   }
@@ -534,12 +572,14 @@ function assertDarwinSigningAndLibraryValidation(appPath, deps = {}) {
 
   const runSync = deps.spawnSync ?? spawnSync;
   const log = deps.log ?? console.log;
-  assertDarwinBundleEntitlements(appPath, { runSync, log });
+  const allowSelfSigned = deps.allowSelfSigned === true;
+  assertDarwinBundleEntitlements(appPath, { runSync, log, allowSelfSigned });
   assertDarwinAdhocAddonLibraryValidation(appPath, {
     runSync,
     arch: deps.arch ?? process.arch,
     log,
     findAddon: deps.findBundledDarwinPtyAddon ?? findBundledDarwinPtyAddon,
+    allowSelfSigned,
   });
 }
 
@@ -1325,10 +1365,11 @@ async function smokePackagedDesktopApp({
   executablePath = getExecutablePath(appPath),
   launchArgs = [],
   expectedSandbox,
+  allowSelfSigned = false,
 }) {
   assertExecutable(executablePath, "Packaged app executable");
   assertLinuxDesktopIdentity(appPath);
-  assertDarwinSigningAndLibraryValidation(appPath);
+  assertDarwinSigningAndLibraryValidation(appPath, { allowSelfSigned });
   await smokeColdCliDaemonStart({ appPath });
 
   const userData = createTempDir("paseo-smoke-user-data-");
@@ -1450,12 +1491,15 @@ module.exports = {
 if (require.main === module) {
   const appIndex = process.argv.indexOf("--app");
   const appPath = appIndex >= 0 ? process.argv[appIndex + 1] : null;
+  const allowSelfSigned = process.argv.includes("--allow-self-signed");
   if (!appPath) {
-    process.stderr.write("Usage: node smoke-packaged-desktop-app.js --app <Paseo.app>\n");
+    process.stderr.write(
+      "Usage: node smoke-packaged-desktop-app.js --app <Paseo.app> [--allow-self-signed]\n",
+    );
     process.exit(2);
   }
 
-  smokePackagedDesktopApp({ appPath }).catch((error) => {
+  smokePackagedDesktopApp({ appPath, allowSelfSigned }).catch((error) => {
     const message = error instanceof Error ? (error.stack ?? error.message) : String(error);
     process.stderr.write(`${message}\n`);
     process.exit(1);

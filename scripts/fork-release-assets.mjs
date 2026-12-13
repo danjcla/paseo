@@ -37,9 +37,7 @@ async function describe(release, platform, file) {
   const hash = createHash("sha256");
   for await (const block of createReadStream(file)) hash.update(block);
   const asset = { name, size: fileStat.size, sha256: hash.digest("hex") };
-  return platform === "macos"
-    ? { ...asset, signing: "apple-development", notarized: false }
-    : asset;
+  return platform === "macos" ? { ...asset, signing: "self-signed", notarized: false } : asset;
 }
 
 const recordPath = (platform, file) => join(dirname(file), platform + "-provenance.json");

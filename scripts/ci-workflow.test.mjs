@@ -787,7 +787,7 @@ test("desktop release creates release-manifests before entering it and uses the 
   assert.match(workflow, /mkdir -p release-manifests\s*\n\s+cd release-manifests/);
 });
 
-test("fork Mac release verifies Apple Development signing and public assets", () => {
+test("fork Mac release verifies self-signed signing, cert pin, and public assets", () => {
   const workflow = readFileSync(
     new URL(".github/workflows/android-fork-release.yml", repoRoot),
     "utf8",
@@ -798,20 +798,44 @@ test("fork Mac release verifies Apple Development signing and public assets", ()
   assert.match(mac, /github\.ref_protected/);
   assert.deepEqual(
     [...mac.matchAll(/secrets\.(\w+)/g)].map((match) => match[1]),
-    ["MACOS_FORK_CERTIFICATE", "MACOS_FORK_CERTIFICATE_PASSWORD"],
+    ["MACOS_FORK_SELFSIGN_CERTIFICATE", "MACOS_FORK_SELFSIGN_CERTIFICATE_PASSWORD"],
   );
-  assert.match(mac, /CSC_NAME: "Apple Development:"/);
-  assert.match(mac, /-c\.mac\.type=development -c\.mac\.notarize=false -c\.forceCodeSigning=true/);
+  assert.doesNotMatch(
+    mac,
+    /MACOS_FORK_TEAM_ID|MACOS_FORK_ASC_|APPLE_ID|APPLE_API_|MACOS_FORK_CERTIFICATE\b|MACOS_FORK_CERTIFICATE_PASSWORD\b/,
+  );
+  assert.match(mac, /EXPECTED_SIGNER_CN: "Paseo Fork Self-Signed Code Signing \(frdminc\)"/);
+  assert.match(
+    mac,
+    /EXPECTED_CERT_SHA256: "B5:3E:57:77:2E:74:ED:9B:7F:5D:EA:0A:EC:6B:95:BB:35:10:6F:3C:FC:B3:CD:15:F8:B0:00:5D:0F:C0:5E:DA"/,
+  );
+  assert.match(mac, /CSC_IDENTITY_AUTO_DISCOVERY: "false"/);
+  assert.match(mac, /create-keychain/);
+  assert.match(mac, /delete-keychain/);
+  assert.match(mac, /trap cleanup EXIT/);
+  assert.match(mac, /PASEO_MAC_SIGN_IDENTITY="\$cert_sha1"/);
+  assert.match(mac, /PASEO_MAC_SIGN_KEYCHAIN="\$keychain_path"/);
+  assert.match(mac, /-c\.mac\.notarize=false/);
+  assert.match(mac, /-c\.mac\.hardenedRuntime=true/);
+  assert.match(mac, /-c\.mac\.timestamp=none/);
+  assert.match(mac, /-c\.mac\.entitlements=build\/entitlements\.mac\.selfsign\.plist/);
+  assert.match(
+    mac,
+    /-c\.mac\.entitlementsInherit=build\/entitlements\.mac\.selfsign\.inherit\.plist/,
+  );
+  assert.match(mac, /-c\.forceCodeSigning=true/);
   assert.match(mac, /codesign --verify --deep --strict/);
-  assert.match(mac, /TeamIdentifier=\$EXPECTED_TEAM/);
-  assert.match(mac, /Authority=Apple Development:/);
+  assert.match(mac, /Authority=\$EXPECTED_SIGNER_CN/);
+  assert.match(mac, /--extract-certificates=/);
+  assert.match(mac, /packaged-app-smoke\.js --app "\$app" --allow-self-signed/);
   assert.match(mac, /disable-app-updates/);
   assert.match(mac, /app-update\.yml/);
-  assert.doesNotMatch(mac, /xcrun stapler|spctl --assess/);
+  assert.doesNotMatch(mac, /xcrun stapler|spctl --assess|TeamIdentifier=/);
 
   const publish = jobs.get("publish").join("\n");
-  assert.match(publish, /Apple Development signed and unnotarized/);
-  assert.match(publish, /Privacy & Security.*Open Anyway/);
+  assert.match(publish, /self-signed \(CN: Paseo Fork Self-Signed Code Signing \(frdminc\)/);
+  assert.match(publish, /and unnotarized/);
+  assert.match(publish, /clear quarantine or trust the certificate per host/);
   assert.match(
     publish,
     /https:\/\/github\.com\/\$GITHUB_REPOSITORY\/releases\/download\/\$TAG\/\$asset/,

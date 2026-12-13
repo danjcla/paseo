@@ -66,7 +66,7 @@ test("packages the two verified assets and manifest, ignoring extras", (t) => {
   assert.equal(manifest.attempt, "2");
   assert.deepEqual(Object.keys(manifest.assets), ["android", "macos"]);
   assert.equal(manifest.assets.macos.name, macAsset);
-  assert.equal(manifest.assets.macos.signing, "apple-development");
+  assert.equal(manifest.assets.macos.signing, "self-signed");
   assert.equal(manifest.assets.macos.notarized, false);
   assert.match(readFileSync(join(f.out, "SHA256SUMS"), "utf8"), /^[a-f0-9]{64}  paseo-fork-v/m);
 });
