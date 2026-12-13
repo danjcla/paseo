@@ -144,6 +144,7 @@ class LinuxPromoteTests(unittest.TestCase):
             "macos_asar_sha256": hashlib.sha256(asar.read_bytes()).hexdigest(),
             "macos_cdhash": cdhash,
             "macos_team_id": "XWZC8G497C",
+            "macos_cert_sha256": "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
             "kit_manifest_sha256": km["kit_manifest_sha256"],
             "expected_canary_run_dir": mrun,
             "linux_deploy_remotes": {
@@ -201,6 +202,7 @@ class LinuxPromoteTests(unittest.TestCase):
             host="mac", app_path=app, zip_path=zip_path, paseo_home=mhome_dir,
             run_dir=morun, log_file=log_file, out_path=ev / "ue.json",
             codesign_fn=lambda _p: f"CDHash={cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
             now=t0 + dt.timedelta(minutes=8, seconds=30),
         )
         mcr.record_online_quit_receipt(

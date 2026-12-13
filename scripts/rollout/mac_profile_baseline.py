@@ -130,11 +130,13 @@ def main(argv=None):
         timeout=12,
         check=True,
     )
-    bundle = {
-        line.split("=", 1)[0]: line.split("=", 1)[1]
-        for line in signed.stderr.splitlines()
-        if line.startswith(("TeamIdentifier=", "CDHash="))
-    }
+    bundle = {}
+    for line in signed.stderr.splitlines():
+        if line.startswith(("TeamIdentifier=", "CDHash=")):
+            key, val = line.split("=", 1)
+            bundle[key] = val
+        elif line.startswith("Authority=") and "Authority" not in bundle:
+            bundle["Authority"] = line.split("=", 1)[1]
     database = sqlite_profile(home / "paseo.db")
     second = cli_json(cli, "daemon", "status")
     for key in ("serverId", "home", "pid", "daemonVersion"):

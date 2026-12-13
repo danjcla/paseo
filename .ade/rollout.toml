@@ -92,7 +92,7 @@ describe = "Qualified paseo-nix pin (PIN paseo <url> <hash>) recorded and sent t
 
 [[hold.conditions]]
 id = "artifact-pins"
-describe = "Pre-canary combined public GitHub Release for self-use published on the qualified v0.21.1 tag (publishing the Android APK sh.paseo.fork and Apple Development OU=XWZC8G497C dev-signed/unnotarized macOS arm64 ZIP together, with accurate dev-signed/unnotarized manifest and zero Developer ID/ASC notarization credentials); ZIP path, size and SHA-256, ASAR SHA-256, CDHash, team (OU=XWZC8G497C), and Android APK SHA-256 filled into scripts/rollout/cutover_steps.py, docs/rollout/RUNBOOK.md, and external $PINS_FILE (with external $KIT_MANIFEST digest recorded only in external $PINS_FILE and $CONTROL_STATE). (Post-rollout Android device installation happens separately after verified host rollout.)"
+describe = "Pre-canary combined public GitHub Release for self-use published on the qualified v0.21.1 tag (publishing the Android APK sh.paseo.fork and Apple Development CN='Apple Development: djbclark@gmail.com (R7NDWQV585)' OU=XWZC8G497C leaf cert SHA-256 7C:DC:6E:2F:47:D3:B6:C1:29:9A:44:E2:4F:33:29:BA:68:35:9E:28:95:84:02:BF:06:13:D4:9D:8E:DB:21:50 dev-signed/unnotarized macOS arm64 ZIP together, with accurate dev-signed/unnotarized manifest and zero Developer ID/ASC notarization credentials); ZIP path, size and SHA-256, ASAR SHA-256, CDHash, team (OU=XWZC8G497C), leaf cert SHA-256, and Android APK SHA-256 filled into scripts/rollout/cutover_steps.py, docs/rollout/RUNBOOK.md, and external $PINS_FILE (with external $KIT_MANIFEST digest recorded only in external $PINS_FILE and $CONTROL_STATE). (Post-rollout Android device installation happens separately after verified host rollout.)"
 
 [[hold.conditions]]
 id = "baselines"
@@ -460,7 +460,7 @@ id = "mac-updater-inert"
 phase = "post"
 platforms = ["macos"]
 run = 'python3 -I -B "$KIT"/mac_canary_receipt.py inspect-updater-bundle --host "$HOST_NAME" --app-path "$APP_PATH" --zip-path "$ZIP_PATH" --paseo-home "$DATA_ROOT" --run-dir "$ONLINE_RUN" --log-file "$MAIN_LOG" --out "$ONLINE_RUN/updater-inert.json"'
-describe = "Host-common read-only Step 9b bundle & log inspection (valid on BOTH mac and bigmac): directly inspects $APP_PATH, $ZIP_PATH, $MAIN_LOG, and $DATA_ROOT/paseo.pid to verify app-update.yml absent, disable-app-updates present, clean updater log (no auto-update download/quitAndInstall), and emits real observed app.asar SHA-256, ZIP SHA-256, codesign CDHash, and TeamIdentifier (never copied from pins)."
+describe = "Host-common read-only Step 9b bundle & log inspection (valid on BOTH mac and bigmac): directly inspects $APP_PATH, $ZIP_PATH, $MAIN_LOG, and $DATA_ROOT/paseo.pid to verify app-update.yml absent, disable-app-updates present, clean updater log (no auto-update download/quitAndInstall), and emits real observed app.asar SHA-256, ZIP SHA-256, codesign CDHash, TeamIdentifier, and extracted leaf cert SHA-256 (never copied from pins)."
 on_fail = "rollback"
 
 [[checks]]

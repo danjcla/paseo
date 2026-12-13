@@ -29,8 +29,8 @@ Project-specific lessons from Paseo fork cutovers (Forks 5–13) across macOS (`
 
 ## 6. macOS Dev-Signed / Unnotarized Identity Pins and Day-of Drift (macOS, Forks 10–13)
 
-- **What happened:** On cutover day, `mac`'s pending updater cache had rotated from 0.19.1 to 0.19.2 and its rollback path differed from the shared pin. Self-use fork builds are also signed with Apple Development (`OU=XWZC8G497C`) without notarization, so release metadata must never imply Developer ID or notarized status.
-- **Rule:** Pin exact ZIP SHA-256, `app.asar` SHA-256, bundle `CDHash`, and signing identity (`OU=XWZC8G497C`, explicitly marked development-signed / unnotarized with zero Developer ID or ASC notarization credentials). Re-capture the baseline on cutover day after quiescence and compare every frozen pin (`pins-vs-day-of-baseline`); hold on any drift until freshly reviewed pins are issued.
+- **What happened:** On cutover day, `mac`'s pending updater cache had rotated from 0.19.1 to 0.19.2 and its rollback path differed from the shared pin. Self-use fork builds are also signed with Apple Development (`CN=Apple Development: djbclark@gmail.com (R7NDWQV585)`, `OU=XWZC8G497C`, leaf cert SHA-256 `7C:DC:6E:2F:47:D3:B6:C1:29:9A:44:E2:4F:33:29:BA:68:35:9E:28:95:84:02:BF:06:13:D4:9D:8E:DB:21:50`) without notarization, so release metadata must never imply Developer ID or notarized status, and per-host staging must clear `com.apple.quarantine` only after pinned hash and certificate checks pass rather than relying on Gatekeeper.
+- **Rule:** Pin exact ZIP SHA-256, `app.asar` SHA-256, bundle `CDHash`, `TeamIdentifier` (`XWZC8G497C`), Apple Development `Authority`, and extracted leaf certificate SHA-256 (explicitly marked development-signed / unnotarized with zero Developer ID or ASC notarization credentials). Re-capture the baseline on cutover day after quiescence and compare every frozen pin (`pins-vs-day-of-baseline`); hold on any drift until freshly reviewed pins are issued.
 
 ## 7. Plugin Currency Isolation and Strict Final Inventory (NixOS & macOS, Fork 12–13)
 

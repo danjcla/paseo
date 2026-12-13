@@ -5,7 +5,7 @@
 # clean operator terminal and approval. Quit checks record evidence but never
 # quit an app. Launch steps open only the pinned installed bundle.
 
-import argparse, datetime, hashlib, json, os, pathlib, plistlib, pwd, re, secrets, shlex, shutil, stat, subprocess, sys, time, unicodedata, zipfile
+import argparse, datetime, hashlib, json, os, pathlib, plistlib, pwd, re, secrets, shlex, shutil, stat, subprocess, sys, tempfile, time, unicodedata, zipfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 RUNBOOK = HERE.parents[1] / 'docs' / 'rollout' / 'RUNBOOK.md'
@@ -17,7 +17,7 @@ READY_HELPER_SHA256 = 'a1311799a10d4ee75a27ef8de87b1efdd4a729adf123e327bf351c59a
 OFFLINE_HELPER = HERE / 'mac_offline.py'
 OFFLINE_HELPER_SHA256 = '527222630269876fd38eab1b277391216287d2c659332a159423fdb9184c2d49'
 
-RUNBOOK_SHA256 = '803427435f1282adbedf85fc28aed656765463cdaacf78ba5046240e3bbaae7d'  # refresh after artifact pin changes
+RUNBOOK_SHA256 = '7cdc3ec9d53c04fe7ec503d3f30c2bba0e9355a0531c822715ddf9822244d18f'  # refresh after artifact pin changes
 ZIP_REAL = pathlib.Path(
     '/Users/djbclark/.local/state/paseo-staging/20261211-fork13-0.21.1/Paseo-main-arm64-signed.zip'
 )
@@ -34,9 +34,13 @@ EXPECT_REAL = {
     'new_asar_sha': None,
     'new_cdhash': None,
     'new_team': 'XWZC8G497C',
+    'new_signer_cn': 'Apple Development: djbclark@gmail.com (R7NDWQV585)',
+    'new_cert_sha256': '7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150',
     'old_asar_sha': 'e92b93b6f7d08dee56332bce605d46e56ed2c4dda0fbd1361e3851dec26e2b32',
     'old_cdhash': 'fd02a09e90e94b65858877f824df8ccdd0244d2e',
     'old_team': '99ZMJMKU9Y',
+    'old_signer_cn': None,
+    'old_cert_sha256': None,
     'host_server_id_sha256': '20e3cfc05938387b6dfde39dd45409a8edfd463aeb530c54650fa806af9e7477',
     'old_update_feed': True,
     'pending_name': PENDING_NAME,
@@ -306,8 +310,35 @@ class Ctx:
         m = re.search(r'^TeamIdentifier=([A-Z0-9]+)$', r.stderr + r.stdout, re.M)
         return m[1] if m else None
 
+    def signer_cn(self, path):
+        r = _run(['/usr/bin/codesign', '-dvvv', str(path)], timeout=120)
+        if r.returncode != 0:
+            return None
+        m = re.search(r'^Authority=(.+)$', r.stderr + r.stdout, re.M)
+        return m[1].strip() if m and m[1].strip() else None
+
+    def cert_sha256(self, path):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix='paseo-cs-cert-'))
+        try:
+            prefix = str(tmp / 'cert-')
+            r = _run(['/usr/bin/codesign', '-d', f'--extract-certificates={prefix}', str(path)], timeout=120)
+            leaf = tmp / 'cert-0'
+            if r.returncode != 0 or not leaf.is_file() or leaf.is_symlink():
+                return None
+            fp = _run(['/usr/bin/openssl', 'x509', '-inform', 'DER', '-in', str(leaf),
+                       '-noout', '-fingerprint', '-sha256'], timeout=60)
+            if fp.returncode != 0 or '=' not in fp.stdout:
+                return None
+            val = fp.stdout.strip().split('=', 1)[1].strip().replace(':', '').lower()
+            return val if re.fullmatch(r'[0-9a-f]{64}', val) else None
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def quarantine(self, path):
         return _run(['/usr/bin/xattr', '-p', 'com.apple.quarantine', str(path)]).returncode == 0
+
+    def clear_quarantine(self, path):
+        return _run(['/usr/bin/xattr', '-dr', 'com.apple.quarantine', str(path)], timeout=60).returncode == 0
 
     def net_raw(self):
         return offline_helper().collect()
@@ -464,6 +495,14 @@ class FakeCtx(Ctx):
         exe = pathlib.Path(path) / 'Contents/MacOS/Paseo'
         return json.loads(self._read('teams-by-exe.json', '{}')).get(sha_file(exe)) if exe.is_file() else None
 
+    def signer_cn(self, path):
+        exe = pathlib.Path(path) / 'Contents/MacOS/Paseo'
+        return json.loads(self._read('signer-cn-by-exe.json', '{}')).get(sha_file(exe)) if exe.is_file() else None
+
+    def cert_sha256(self, path):
+        exe = pathlib.Path(path) / 'Contents/MacOS/Paseo'
+        return json.loads(self._read('cert-sha256-by-exe.json', '{}')).get(sha_file(exe)) if exe.is_file() else None
+
     def cdhash(self, path):
         p = pathlib.Path(path)
         by_path = self.root / 'cdhash-by-path.json'
@@ -483,6 +522,14 @@ class FakeCtx(Ctx):
 
     def quarantine(self, path):
         return (self.root / 'quarantine.flag').exists()
+
+    def clear_quarantine(self, path):
+        if (self.root / 'quarantine-clear-fail.flag').exists():
+            return False
+        q = self.root / 'quarantine.flag'
+        if q.exists():
+            q.unlink()
+        return True
 
     def net_raw(self):
         return json.loads(self._read('net.json', '{"probes": {"fixture": {"state": "connected"}}}'))
@@ -631,13 +678,21 @@ def bundle_identity_ok(ctx, app, target):
     has_feed = feed.exists() or feed.is_symlink()
     expect_feed = target == 'old' and ctx.expect['old_update_feed']
     feed_ok = (feed.is_file() and not feed.is_symlink()) if expect_feed else not has_feed
-    want_team = ctx.expect[f'{target}_team']
+    want_team = ctx.expect.get(f'{target}_team')
     team = ctx.team_identifier(p) if want_team else None
+    want_signer_cn = ctx.expect.get(f'{target}_signer_cn')
+    signer_cn = ctx.signer_cn(p) if want_signer_cn else None
+    want_cert_sha256 = ctx.expect.get(f'{target}_cert_sha256')
+    cert_sha256 = ctx.cert_sha256(p) if want_cert_sha256 else None
     ok = (ver == want_ver and bid == ctx.expect['bundle_id'] and asar_sha == want_asar
           and bool(cd) and bool(want_cd) and cd.lower() == want_cd.lower()
-          and (want_team is None or team == want_team) and feed_ok)
+          and (want_team is None or team == want_team)
+          and (want_signer_cn is None or signer_cn == want_signer_cn)
+          and (want_cert_sha256 is None or (bool(cert_sha256) and cert_sha256.lower() == want_cert_sha256.lower()))
+          and feed_ok)
     facts = {'version': ver, 'bundleId': bid, 'asarSha256': asar_sha, 'cdhash': cd,
-             'team': team, 'hasUpdateFeed': has_feed, 'expectedUpdateFeed': expect_feed}
+             'team': team, 'signerCn': signer_cn, 'certSha256': cert_sha256,
+             'hasUpdateFeed': has_feed, 'expectedUpdateFeed': expect_feed}
     return ok, facts
 
 
@@ -1706,10 +1761,19 @@ def cmd_stage(ctx, a):
     ok &= ctx.check('staged app.asar matches the recorded fork 11 (0.19.3) SHA',
                     asar_sha == ctx.expect['new_asar_sha'], asarSha256=asar_sha)
     ok &= ctx.check('codesign --verify --deep --strict on the staged bundle', ctx.codesign_ok(app))
-    if ctx.expect['new_team']:
+    if ctx.expect.get('new_team'):
         team = ctx.team_identifier(app)
         ok &= ctx.check('staged bundle uses the pinned fork signing team',
                         team == ctx.expect['new_team'], team=team)
+    if ctx.expect.get('new_signer_cn'):
+        scn = ctx.signer_cn(app)
+        ok &= ctx.check('staged bundle uses the pinned leaf Authority CN',
+                        scn == ctx.expect['new_signer_cn'], signerCn=scn, expected=ctx.expect['new_signer_cn'])
+    if ctx.expect.get('new_cert_sha256'):
+        csha_cert = ctx.cert_sha256(app)
+        ok &= ctx.check('staged bundle leaf certificate matches the pinned SHA-256',
+                        bool(csha_cert) and csha_cert.lower() == ctx.expect['new_cert_sha256'].lower(),
+                        certSha256=csha_cert, expected=ctx.expect['new_cert_sha256'])
     feed = app / 'Contents/Resources/app-update.yml'
     ok &= ctx.check('the staged bundle has no Contents/Resources/app-update.yml (publish: null, no update feed)',
                     not (feed.exists() or feed.is_symlink()))
@@ -1722,13 +1786,28 @@ def cmd_stage(ctx, a):
                     cdhash=cd, expected=ctx.expect['new_cdhash'])
     if a.expect_cdhash:
         ok &= ctx.check('CDHash equals --expect-cdhash', bool(cd) and cd.lower() == a.expect_cdhash.lower(), cdhash=cd)
-    q = ctx.quarantine(app)
-    ctx.say('NOTE', f'quarantine attribute on the staged bundle: {"PRESENT (Gatekeeper may prompt: a rollback trigger)" if q else "absent"}')
     if not ok:
         raise Stop('staged bundle failed verification; nothing was moved')
+    q_before = ctx.quarantine(app)
+    q_cleared = False
+    if q_before:
+        cleared = ctx.clear_quarantine(app)
+        q_after = ctx.quarantine(app)
+        ok &= ctx.check('cleared com.apple.quarantine on verified staged bundle',
+                        cleared and not q_after, cleared=cleared, quarantineAfter=q_after)
+        ok &= ctx.check('codesign --verify --deep --strict still passes after clearing quarantine',
+                        ctx.codesign_ok(app))
+        q_cleared = cleared and not q_after
+    else:
+        ctx.say('NOTE', 'quarantine attribute on the staged bundle: absent')
+    if not ok:
+        raise Stop('staged bundle quarantine clearance failed; nothing was moved')
     man = manifest(app)
     save_manifest(run / 'manifest-stage.json', man)
-    write_done(run, 'stage', {'files': sum(1 for v in man.values() if v['t'] == 'f'), 'quarantine': q,
+    write_done(run, 'stage', {'files': sum(1 for v in man.values() if v['t'] == 'f'),
+                              'quarantine': ctx.quarantine(app),
+                              'quarantineWasPresent': q_before,
+                              'quarantineCleared': q_cleared,
                               'zipCopySha256': csha, 'asarSha256': asar_sha, 'cdhash': cd})
     print('\nSTAGE OK. Next: swap')
     return 0

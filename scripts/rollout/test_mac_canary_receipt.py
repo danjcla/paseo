@@ -82,6 +82,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
             "macos_asar_sha256": self.asar_sha,
             "macos_cdhash": self.cdhash,
             "macos_team_id": "XWZC8G497C",
+            "macos_cert_sha256": "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
             "kit_manifest_sha256": self.kit_sha,
         }
         self.pins_file.write_text(json.dumps(self.pins), encoding="utf-8")
@@ -181,6 +182,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
             log_file=self.log_file,
             out_path=self.updater_evidence,
             codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
             now=self.t0 + dt.timedelta(minutes=10, seconds=30),
         )
 
@@ -338,6 +340,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
             log_file=self.log_file,
             out_path=self.ev / "bigmac-updater.json",
             codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
         )
         self.assertTrue(ev["ok"])
         self.assertEqual(ev["host"], "bigmac")
@@ -367,6 +370,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 paseo_home=self.paseo_home_path, run_dir=self.online_run_dir,
                 log_file=self.log_file, out_path=self.ev / "bad-yml.json",
                 codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
             )
         yml.unlink()
 
@@ -379,6 +383,7 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 paseo_home=self.paseo_home_path, run_dir=self.online_run_dir,
                 log_file=dirty_log, out_path=self.ev / "bad-log.json",
                 codesign_fn=lambda _p: f"CDHash={self.cdhash}\nTeamIdentifier=XWZC8G497C\n",
+            cert_sha256_fn=lambda _p: "7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150",
             )
 
         # Mismatched observed_asar_sha256 fails record-online-quit
@@ -392,6 +397,19 @@ class MacCanaryReceiptTests(unittest.TestCase):
                 paseo_home=self.paseo_home, pre_quit_capture=self.pre_quit_capture,
                 post_quit_readiness=self.post_quit_readiness, updater_evidence=bad_ue_path,
                 pins_file=self.pins_file, out_path=self.ev / "bad-oq.json",
+            )
+
+        # Wrong leaf cert SHA-256 fails closed
+        bad_cert_ue = json.loads(self.updater_evidence.read_text(encoding="utf-8"))
+        bad_cert_ue["observed_cert_sha256"] = _hex("9", 64)
+        bad_cert_path = self.ev / "bad-cert-ue.json"
+        bad_cert_path.write_text(json.dumps(bad_cert_ue), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "observed_cert_sha256"):
+            mcr.record_online_quit_receipt(
+                host="mac", run_dir=self.run_dir, online_run_dir=self.online_run_dir,
+                paseo_home=self.paseo_home, pre_quit_capture=self.pre_quit_capture,
+                post_quit_readiness=self.post_quit_readiness, updater_evidence=bad_cert_path,
+                pins_file=self.pins_file, out_path=self.ev / "bad-cert-oq.json",
             )
 
     def test_rejects_broken_lineage_out_of_order_and_prerelease_vitals(self) -> None:

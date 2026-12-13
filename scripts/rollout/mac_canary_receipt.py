@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -61,9 +62,10 @@ PIN_KEYS = (
     "macos_asar_sha256",
     "macos_cdhash",
     "macos_team_id",
+    "macos_cert_sha256",
     "kit_manifest_sha256",
 )
-SHA256_PIN_KEYS = ("macos_zip_sha256", "macos_asar_sha256", "kit_manifest_sha256")
+SHA256_PIN_KEYS = ("macos_zip_sha256", "macos_asar_sha256", "macos_cert_sha256", "kit_manifest_sha256")
 HEX40_PIN_KEYS = ("source_sha", "tree_sha", "macos_cdhash")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40,64}$")
@@ -373,6 +375,41 @@ def _default_codesign(app_path: Path) -> str:
     return proc.stderr + "\n" + proc.stdout
 
 
+def _default_cert_sha256(app_path: Path) -> str:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="paseo-cert-extract-"))
+    try:
+        prefix = str(tmp_dir / "cert-")
+        proc = subprocess.run(
+            ["/usr/bin/codesign", "-d", f"--extract-certificates={prefix}", str(app_path)],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        if proc.returncode != 0:
+            raise ValueError(
+                f"codesign --extract-certificates failed ({proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()[:200]}"
+            )
+        leaf = tmp_dir / "cert-0"
+        if not leaf.is_file() or leaf.is_symlink():
+            raise ValueError("codesign --extract-certificates did not emit a leaf certificate (cert-0)")
+        fp = subprocess.run(
+            ["/usr/bin/openssl", "x509", "-inform", "DER", "-in", str(leaf), "-noout", "-fingerprint", "-sha256"],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+        if fp.returncode != 0:
+            raise ValueError(
+                f"openssl x509 -fingerprint failed ({fp.returncode}): {(fp.stderr or fp.stdout).strip()[:200]}"
+            )
+        raw = fp.stdout.strip()
+        if "=" not in raw:
+            raise ValueError(f"unexpected openssl fingerprint output: {raw!r}")
+        normalized = raw.split("=", 1)[1].strip().replace(":", "").lower()
+        if not SHA256_RE.match(normalized):
+            raise ValueError(f"invalid extracted certificate SHA-256: {normalized!r}")
+        return normalized
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def inspect_updater_bundle(
     *,
     host: str,
@@ -383,6 +420,7 @@ def inspect_updater_bundle(
     log_file: Path,
     out_path: Path,
     codesign_fn=_default_codesign,
+    cert_sha256_fn=_default_cert_sha256,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Host-common (mac and bigmac) real on-disk bundle & updater-inert inspection."""
@@ -417,6 +455,9 @@ def inspect_updater_bundle(
         raise ValueError(f"codesign did not yield a valid CDHash: {cdhash!r}")
     if not team_id:
         raise ValueError("codesign did not yield a non-empty TeamIdentifier")
+    cert_sha256 = str(cert_sha256_fn(app_path)).strip().replace(":", "").lower()
+    if not SHA256_RE.match(cert_sha256):
+        raise ValueError(f"codesign leaf certificate did not yield a valid SHA-256: {cert_sha256!r}")
 
     log_text = _read_regular_bytes(log_file, "updater/main log").decode("utf-8", errors="replace")
     bad_match = BAD_UPDATER_LOG_RE.search(log_text)
@@ -459,6 +500,7 @@ def inspect_updater_bundle(
         "observed_zip_sha256": observed_zip_sha256,
         "observed_cdhash": cdhash,
         "observed_team_id": team_id,
+        "observed_cert_sha256": cert_sha256,
     }
     _atomic_write_0600(out_path, (json.dumps(evidence, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return evidence
@@ -571,6 +613,7 @@ def record_online_quit_receipt(
     obs_zip = ue_data.get("observed_zip_sha256")
     obs_cdhash = ue_data.get("observed_cdhash")
     obs_team = ue_data.get("observed_team_id")
+    obs_cert_sha256 = ue_data.get("observed_cert_sha256")
     if obs_asar != pins["macos_asar_sha256"]:
         raise ValueError(f"observed_asar_sha256 {obs_asar!r} != pinned {pins['macos_asar_sha256']!r}")
     if obs_zip != pins["macos_zip_sha256"]:
@@ -579,6 +622,8 @@ def record_online_quit_receipt(
         raise ValueError(f"observed_cdhash {obs_cdhash!r} != pinned {pins['macos_cdhash']!r}")
     if obs_team != pins["macos_team_id"]:
         raise ValueError(f"observed_team_id {obs_team!r} != pinned {pins['macos_team_id']!r}")
+    if obs_cert_sha256 != pins["macos_cert_sha256"]:
+        raise ValueError(f"observed_cert_sha256 {obs_cert_sha256!r} != pinned {pins['macos_cert_sha256']!r}")
 
     receipt = {
         "schema": SCHEMA,
@@ -603,6 +648,7 @@ def record_online_quit_receipt(
         "observed_zip_sha256": obs_zip,
         "observed_cdhash": obs_cdhash,
         "observed_team_id": obs_team,
+        "observed_cert_sha256": obs_cert_sha256,
         "updater_inert": True,
     }
     _atomic_write_0600(out_path, (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
@@ -804,6 +850,7 @@ def produce_receipt(
         or oq_data.get("observed_zip_sha256") != pins["macos_zip_sha256"]
         or oq_data.get("observed_cdhash") != pins["macos_cdhash"]
         or oq_data.get("observed_team_id") != pins["macos_team_id"]
+        or oq_data.get("observed_cert_sha256") != pins["macos_cert_sha256"]
     ):
         raise ValueError("online-quit-receipt observed bundle hashes disagree with pins_file")
     ts_oq = _extract_observed_at(oq_data, "online-quit-receipt")
@@ -861,6 +908,7 @@ def produce_receipt(
             "zip_sha256": oq_data["observed_zip_sha256"],
             "cdhash": oq_data["observed_cdhash"],
             "team_id": oq_data["observed_team_id"],
+            "cert_sha256": oq_data["observed_cert_sha256"],
             "updater_evidence_sha256": ue_sha,
         },
         **{key: pins[key] for key in PIN_KEYS},
@@ -1042,6 +1090,18 @@ def verify_downstream_admission(
     for key in PIN_KEYS:
         if receipt.get(key) != pins[key]:
             raise ValueError(f"pin mismatch for {key}: receipt={receipt.get(key)!r}, pins={pins[key]!r}")
+
+    obs_bundle = receipt.get("observed_bundle")
+    if not isinstance(obs_bundle, dict):
+        raise ValueError("canary receipt missing observed_bundle object")
+    if (
+        obs_bundle.get("asar_sha256") != pins["macos_asar_sha256"]
+        or obs_bundle.get("zip_sha256") != pins["macos_zip_sha256"]
+        or obs_bundle.get("cdhash") != pins["macos_cdhash"]
+        or obs_bundle.get("team_id") != pins["macos_team_id"]
+        or obs_bundle.get("cert_sha256") != pins["macos_cert_sha256"]
+    ):
+        raise ValueError("canary receipt observed_bundle disagrees with pins")
 
     # Enforce BOTH produced_at freshness AND final_observed_at freshness using post-validation clock!
     produced_at = _parse_utc(receipt.get("produced_at"), "produced_at")

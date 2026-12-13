@@ -20,7 +20,7 @@ Set these variables per host before running any command in this runbook:
 - `$TESTED_SOURCE` — checked-out qualified `v0.21.1` fork worktree.
 - `$BEFORE` — `$RUN/pre-stop-agents.pre-quit.json`.
 - `$ROLLOUT_ID` — unique rollout ID for this wave (matches `$PINS_FILE`).
-- `$PINS_FILE` — external read-only JSON pin file (`rollout_id`, `source_sha`, `tree_sha`, `release_tag`, `new_version`, `new_fork_build`, `macos_zip_sha256`, `macos_asar_sha256`, `macos_cdhash`, `macos_team_id`, `kit_manifest_sha256`, `expected_canary_run_dir`, `linux_deploy_remotes`).
+- `$PINS_FILE` — external read-only JSON pin file (`rollout_id`, `source_sha`, `tree_sha`, `release_tag`, `new_version`, `new_fork_build`, `macos_zip_sha256`, `macos_asar_sha256`, `macos_cdhash`, `macos_team_id`, `macos_cert_sha256`, `kit_manifest_sha256`, `expected_canary_run_dir`, `linux_deploy_remotes`).
 - `$KIT_MANIFEST` — external `kit-manifest.json` (+ mandatory `kit-manifest.json.sha256`) stored **outside the repository** in the rollout control directory (never embedded in `.ade/rollout.toml`, this runbook, or `cutover_steps.py`).
 - `$CONTROL_STATE` — mandatory external `control_state.json` (+ mandatory `control_state.json.sha256`) refreshed by the live controller (max age 15 minutes; includes monotonic `generation`, `grants`, `in_flight`, `completed_operations`, and mandatory `expected_canary_run_dir`).
 - `$CANARY_RECEIPT` — path to the `mac` canary PASS receipt JSON (+ mandatory `.sha256`) produced by `mac_canary_receipt.py produce`.
@@ -119,7 +119,7 @@ The operator issued an explicit order exception (`djbclark 2026-12-11`, relayed 
 
 This rollout distinguishes two separate Android events:
 
-1. **Pre-canary combined public GitHub Release publication (part of `[hold]` `artifact-pins`):** The qualified `v0.21.1` self-use release workflow publishes the Android APK (`sh.paseo.fork`) and the Apple Development (`OU=XWZC8G497C`, unnotarized) macOS arm64 ZIP together on the public GitHub Release tag before Stage 1 (`mac` canary) begins. Mark the release manifest and notes explicitly as development-signed / unnotarized, with zero Developer ID or App Store Connect notarization credentials.
+1. **Pre-canary combined public GitHub Release publication (part of `[hold]` `artifact-pins`):** The qualified `v0.21.1` self-use release workflow publishes the Android APK (`sh.paseo.fork`) and the Apple Development (`CN=Apple Development: djbclark@gmail.com (R7NDWQV585)`, `OU=XWZC8G497C`, leaf cert SHA-256 `7C:DC:6E:2F:47:D3:B6:C1:29:9A:44:E2:4F:33:29:BA:68:35:9E:28:95:84:02:BF:06:13:D4:9D:8E:DB:21:50`, unnotarized) macOS arm64 ZIP together on the public GitHub Release tag before Stage 1 (`mac` canary) begins. Mark the release manifest and notes explicitly as development-signed / unnotarized, with zero Developer ID or App Store Connect notarization credentials.
 2. **Post-rollout Android device installation:** Installing the published `sh.paseo.fork` APK onto operator phones happens only after all four server/desktop hosts verify cleanly and is not a host entry in `.ade/rollout.toml`.
 
 Never store tokens or credentials in `.ade/rollout.toml`, this runbook, `$PINS_FILE`, or run logs (`[approvals] secrets = []`). Fill every `TBD` row below, `$PINS_FILE`, and `scripts/rollout/cutover_steps.py` (`EXPECT_REAL`) before lifting `[hold]`. Keep the external `$KIT_MANIFEST` digest strictly outside the repository (in `$PINS_FILE` and `$CONTROL_STATE`) so no hashed file ever contains its own digest. On cutover day, compare every frozen pin against the day-of baseline (`pins-vs-day-of-baseline`); any mismatch holds the host until freshly reviewed pins are issued.
@@ -134,7 +134,8 @@ Never store tokens or credentials in `.ade/rollout.toml`, this runbook, `$PINS_F
 | macOS arm64 ZIP SHA-256                                      | `TBD`                                                                                                                   |
 | macOS `app.asar` SHA-256                                     | `TBD`                                                                                                                   |
 | macOS bundle `CDHash`                                        | `TBD`                                                                                                                   |
-| macOS signing identity                                       | Apple Development `OU=XWZC8G497C` (development-signed / unnotarized; zero Developer ID or ASC notarization credentials) |
+| macOS signing identity (`macos_team_id`)                     | Apple Development `CN=Apple Development: djbclark@gmail.com (R7NDWQV585)`, `OU=XWZC8G497C` (development-signed / unnotarized; zero Developer ID or ASC notarization credentials) |
+| macOS leaf certificate SHA-256 (`macos_cert_sha256`)         | `7C:DC:6E:2F:47:D3:B6:C1:29:9A:44:E2:4F:33:29:BA:68:35:9E:28:95:84:02:BF:06:13:D4:9D:8E:DB:21:50` (`7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150`) |
 | macOS updater disable marker                                 | Regular file `Contents/Resources/disable-app-updates` present; `app-update.yml` absent                                  |
 | `paseo-nix` pin URL & SHA-256 (`PIN paseo`)                  | `TBD` (include CI build & run URLs)                                                                                     |
 | Android APK (`sh.paseo.fork`) tag & SHA-256 (pre-canary pub) | `TBD`                                                                                                                   |
@@ -255,6 +256,8 @@ CS stop-check --run-dir "$RUN" --expect-stopped
 
 ### Step 6. Stage the Signed Archive (`mac-stage`)
 
+Stage verifies the copied ZIP SHA-256 and byte size, safe archive paths, `app.asar` SHA-256, `codesign --verify --deep --strict`, pinned `CDHash`, pinned `TeamIdentifier` (`XWZC8G497C`), pinned Apple Development `Authority` (`Apple Development: djbclark@gmail.com (R7NDWQV585)`), and extracted leaf certificate SHA-256 (`7C:DC:6E:2F:47:D3:B6:C1:29:9A:44:E2:4F:33:29:BA:68:35:9E:28:95:84:02:BF:06:13:D4:9D:8E:DB:21:50`). Because development-signed/unnotarized builds do not rely on Gatekeeper/notarization, `stage --apply` clears `com.apple.quarantine` (`xattr -dr com.apple.quarantine`) on the staged bundle only **after** every hash and pinned certificate check passes, then re-verifies `codesign` and records the staged manifest:
+
 ```sh
 "$KIT"/cs.sh --host "$HOST_NAME" stage --run-dir "$RUN"
 "$KIT"/cs.sh --host "$HOST_NAME" stage --run-dir "$RUN" --apply
@@ -333,7 +336,7 @@ Run only after every `verify` check passes. Never pass `--recovery` for step 9b.
    ```sh
    python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$ONLINE_RUN/readiness-before.json" > "$ONLINE_RUN/readiness-after.json"
    ```
-6. Run host-common read-only `mac-updater-inert` (`inspect-updater-bundle`, valid on **both** `mac` and `bigmac`): inspects `$APP_PATH`, `$ZIP_PATH`, `$MAIN_LOG`, and `$DATA_ROOT/paseo.pid` directly to verify `app-update.yml` absent, `disable-app-updates` present, clean updater log (no download or `quitAndInstall` event), and records real observed `app.asar` SHA-256, ZIP SHA-256, `codesign` CDHash, and TeamIdentifier:
+6. Run host-common read-only `mac-updater-inert` (`inspect-updater-bundle`, valid on **both** `mac` and `bigmac`): inspects `$APP_PATH`, `$ZIP_PATH`, `$MAIN_LOG`, and `$DATA_ROOT/paseo.pid` directly to verify `app-update.yml` absent, `disable-app-updates` present, clean updater log (no download or `quitAndInstall` event), and records real observed `app.asar` SHA-256, ZIP SHA-256, `codesign` CDHash, `TeamIdentifier`, and extracted leaf certificate SHA-256:
    ```sh
    python3 -I -B "$KIT"/mac_canary_receipt.py inspect-updater-bundle \
      --host "$HOST_NAME" \

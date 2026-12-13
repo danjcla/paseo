@@ -118,6 +118,12 @@ class Fake:
         self.write_cdhashes()
         (r / 'lsof.txt').write_text('')
         (r / 'lsof-open.txt').write_text('')
+        (r / 'signer-cn-by-exe.json').write_text(json.dumps({
+            sha(self.new_exe): cs.EXPECT_REAL['new_signer_cn'],
+        }))
+        (r / 'cert-sha256-by-exe.json').write_text(json.dumps({
+            sha(self.new_exe): cs.EXPECT_REAL['new_cert_sha256'],
+        }))
         if vendor:
             (r / 'teams-by-exe.json').write_text(json.dumps({
                 sha(self.old_exe): cs.EXPECT_REAL['old_team'], sha(self.new_exe): cs.EXPECT_REAL['new_team'],
@@ -158,6 +164,8 @@ class Fake:
             e.update(
                 old_version=self.old_version, new_version=self.new_version, old_update_feed=True,
                 old_team=cs.EXPECT_REAL['old_team'], new_team=cs.EXPECT_REAL['new_team'],
+                old_signer_cn=cs.EXPECT_REAL['old_signer_cn'], new_signer_cn=cs.EXPECT_REAL['new_signer_cn'],
+                old_cert_sha256=cs.EXPECT_REAL['old_cert_sha256'], new_cert_sha256=cs.EXPECT_REAL['new_cert_sha256'],
                 pending_info_sha=cs.sha_file(pend / 'update-info.json'), shipit_state_sha=None,
                 verify_daemon_identity=True,
             )
@@ -342,6 +350,8 @@ class T(unittest.TestCase):
         self.assertEqual((pins['old_version'], pins['new_version']), ('0.19.2', '0.21.1'))
         self.assertEqual(pins['old_team'], '99ZMJMKU9Y')
         self.assertEqual(pins['new_team'], 'XWZC8G497C')
+        self.assertEqual(pins['new_signer_cn'], 'Apple Development: djbclark@gmail.com (R7NDWQV585)')
+        self.assertEqual(pins['new_cert_sha256'], '7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150')
         self.assertEqual(pins['new_fork_build'], 'djbclark fork 13')
         self.assertTrue(pins['old_update_feed'])
         self.assertEqual(pins['shipit_state_sha'], '2bae296b3f81743826cfd94a0431314f1ceda576d1b9e49d96d91fa0ae5208b5')
@@ -377,7 +387,7 @@ class T(unittest.TestCase):
         runbook = cs.RUNBOOK.read_text()
         stage = runbook.split('### Step 6. Stage the Signed Archive', 1)[1].split('### Step 7.', 1)[0]
         self.assertIn(str(cs.ZIP_REAL), stage)
-        for key in ('zip_sha', 'zip_size', 'new_asar_sha', 'new_cdhash', 'new_team'):
+        for key in ('zip_sha', 'zip_size', 'new_asar_sha', 'new_cdhash', 'new_team', 'new_cert_sha256'):
             self.assertIn(str(cs.EXPECT_REAL[key]), stage)
 
     def test_runbook_online_smoke_uses_a_separate_directory_directly_under_the_run_base(self):
@@ -2673,6 +2683,8 @@ class T(unittest.TestCase):
         rb = cs.RUNBOOK.read_text()
         self.assertIn('rev 43', rb.splitlines()[0])
         self.assertIn('Apple Development', rb)
+        self.assertIn('7C:DC:6E:2F:47:D3:B6:C1:29:9A:44:E2:4F:33:29:BA:68:35:9E:28:95:84:02:BF:06:13:D4:9D:8E:DB:21:50', rb)
+        self.assertIn('com.apple.quarantine', rb)
         self.assertIn('installUpdateOnQuit', rb)
         self.assertIn('supports only `--version`', rb)
         self.assertIn('disable-app-updates', rb)
@@ -3187,7 +3199,9 @@ class T(unittest.TestCase):
             'release_tag': 'v0.21.1-fork13', 'new_version': '0.21.1', 'new_fork_build': 'djbclark fork 13',
             'macos_zip_sha256': hashlib.sha256(zip_file.read_bytes()).hexdigest(),
             'macos_asar_sha256': hashlib.sha256(asar_file.read_bytes()).hexdigest(),
-            'macos_cdhash': cdhash, 'macos_team_id': 'XWZC8G497C', 'kit_manifest_sha256': kit_sha,
+            'macos_cdhash': cdhash, 'macos_team_id': 'XWZC8G497C',
+            'macos_cert_sha256': '7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150',
+            'kit_manifest_sha256': kit_sha,
             'expected_canary_run_dir': mrun,
         }
         pins_file.write_text(json.dumps(pins))
@@ -3236,6 +3250,7 @@ class T(unittest.TestCase):
             host='mac', app_path=app_dir, zip_path=zip_file, paseo_home=mhome_dir,
             run_dir=morun, log_file=log_file, out_path=ev / 'ue.json',
             codesign_fn=lambda _p: f'CDHash={cdhash}\nTeamIdentifier=XWZC8G497C\n',
+            cert_sha256_fn=lambda _p: '7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150',
             now=datetime.datetime(2026, 12, 11, 14, 8, 30, tzinfo=datetime.timezone.utc),
         )
         mcr.record_online_quit_receipt(
@@ -3316,6 +3331,61 @@ class T(unittest.TestCase):
 
         self.ok(self.apply('rollback', hook=attach(now)))
         self.ok(self.apply('launch-old', hook=attach(now)))
+
+    def test_apple_dev_stage_verifies_cert_pin_and_clears_quarantine_after_verify(self):
+        self.f.set_procs([])
+        self.record_stopped()
+        self.ok(self.apply('snapshot'))
+
+        # 1. Wrong leaf cert SHA-256 fails closed WITHOUT clearing quarantine
+        (self.f.root / 'quarantine.flag').write_text('1')
+        (self.f.root / 'cert-sha256-by-exe.json').write_text(json.dumps({
+            sha(self.f.new_exe): '0' * 64,
+        }))
+        rc_bad_cert, out_bad_cert = self.apply('stage')
+        self.assertNotEqual(rc_bad_cert, 0, out_bad_cert)
+        self.assertIn('leaf certificate matches the pinned SHA-256', out_bad_cert)
+        self.assertTrue((self.f.root / 'quarantine.flag').exists())
+        shutil.rmtree(self.run_dir / 'stage', ignore_errors=True)
+        if (self.run_dir / cs.STAGE_ZIP_NAME).exists():
+            (self.run_dir / cs.STAGE_ZIP_NAME).unlink()
+
+        # 2. Wrong Authority CN fails closed WITHOUT clearing quarantine
+        (self.f.root / 'cert-sha256-by-exe.json').write_text(json.dumps({
+            sha(self.f.new_exe): cs.EXPECT_REAL['new_cert_sha256'],
+        }))
+        (self.f.root / 'signer-cn-by-exe.json').write_text(json.dumps({
+            sha(self.f.new_exe): 'Wrong Authority CN',
+        }))
+        rc_bad_cn, out_bad_cn = self.apply('stage')
+        self.assertNotEqual(rc_bad_cn, 0, out_bad_cn)
+        self.assertIn('pinned leaf Authority CN', out_bad_cn)
+        self.assertTrue((self.f.root / 'quarantine.flag').exists())
+        shutil.rmtree(self.run_dir / 'stage', ignore_errors=True)
+        if (self.run_dir / cs.STAGE_ZIP_NAME).exists():
+            (self.run_dir / cs.STAGE_ZIP_NAME).unlink()
+
+        # 3. Quarantine clear failure fails closed
+        (self.f.root / 'signer-cn-by-exe.json').write_text(json.dumps({
+            sha(self.f.new_exe): cs.EXPECT_REAL['new_signer_cn'],
+        }))
+        (self.f.root / 'quarantine-clear-fail.flag').write_text('1')
+        rc_qfail, out_qfail = self.apply('stage')
+        self.assertNotEqual(rc_qfail, 0, out_qfail)
+        self.assertIn('quarantine clearance failed', out_qfail)
+        self.assertTrue((self.f.root / 'quarantine.flag').exists())
+        (self.f.root / 'quarantine-clear-fail.flag').unlink()
+        shutil.rmtree(self.run_dir / 'stage', ignore_errors=True)
+        if (self.run_dir / cs.STAGE_ZIP_NAME).exists():
+            (self.run_dir / cs.STAGE_ZIP_NAME).unlink()
+
+        # 4. Valid pinned Apple Dev team + CN + leaf cert SHA-256 clears quarantine and records receipt
+        self.ok(self.apply('stage'))
+        self.assertFalse((self.f.root / 'quarantine.flag').exists())
+        done = json.loads((self.run_dir / 'stage.done.json').read_text())
+        self.assertTrue(done['quarantineWasPresent'])
+        self.assertTrue(done['quarantineCleared'])
+        self.assertFalse(done['quarantine'])
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
