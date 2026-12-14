@@ -356,8 +356,8 @@ function resolveDiscoveryFields(input: {
     }
   }
   const savedEphemeral = previous?.ephemeral ?? false;
-  const ephemeral =
-    daemonOwned && input.incomingEphemeral !== undefined ? input.incomingEphemeral : savedEphemeral;
+  // Like the label marker, the flag belongs to the daemon only while every connection is routed.
+  const ephemeral = daemonOwned ? (input.incomingEphemeral ?? savedEphemeral) : false;
   return {
     label,
     ...(labelSource ? { labelSource } : {}),

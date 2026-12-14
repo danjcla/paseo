@@ -2956,12 +2956,14 @@ export class HostRuntimeStore {
     const apply = (directory: HostDirectory) => {
       if (this.hostObservations.get(serverId)?.client !== client) return;
       const listedServerIds = new Set<string>();
+      let profiles = this.hosts;
       for (const target of directory.hosts) {
-        if (!target.serverId || target.serverId === serverId) continue;
-        listedServerIds.add(target.serverId);
-        const { profiles: next } = upsertHostConnectionInProfiles({
-          profiles: this.hosts,
-          serverId: target.serverId,
+        const targetServerId = target.serverId?.trim();
+        if (!targetServerId || targetServerId === serverId) continue;
+        listedServerIds.add(targetServerId);
+        profiles = upsertHostConnectionInProfiles({
+          profiles,
+          serverId: targetServerId,
           label: target.label ?? undefined,
           ephemeral: target.metadata[HOST_EPHEMERAL_METADATA_KEY] === "true",
           connection: {
@@ -2969,18 +2971,36 @@ export class HostRuntimeStore {
             type: "routed",
             originServerId: serverId,
           },
-        });
-        if (next !== this.hosts) {
-          this.setHostsAndSync(next);
-          void this.persistHosts();
+        }).profiles;
+      }
+      const pruned = removeRoutedConnectionsFromProfiles({
+        profiles,
+        originServerId: serverId,
+        listedServerIds,
+        // Connections this build can't read are the user's; they can't be shown, so keep the host.
+        retainServerIds: new Set(this.unreadableHosts.connectionsByServerId.keys()),
+      });
+      // One update and one write per directory, however many hosts it changes.
+      if (pruned.profiles !== this.hosts) {
+        // A host removed here is gone like `removeHost`, minus the push revocation: the daemon
+        // that held its registration no longer lists it.
+        for (const removedServerId of pruned.removedServerIds) {
+          this.onHostTrustReset(removedServerId);
+          this.unreadableHosts = forgetUnreadableHost(this.unreadableHosts, removedServerId);
         }
-        if (!this.fleetDirectoryDemand.has(target.serverId))
+        this.setHostsAndSync(pruned.profiles);
+        void this.persistHosts().catch((error) =>
+          console.error("[HostRuntime] Failed to persist host registry", error),
+        );
+      }
+      for (const targetServerId of listedServerIds) {
+        if (!this.fleetDirectoryDemand.has(targetServerId))
           this.fleetDirectoryDemand.set(
-            target.serverId,
-            this.acquireDirectoryDemand(target.serverId),
+            targetServerId,
+            this.acquireDirectoryDemand(targetServerId),
           );
       }
-      this.pruneUnlistedRoutes(serverId, listedServerIds);
+      this.releaseFleetDemandWithoutRoute();
     };
     const unsubscribe = observation.subscribe({
       snapshot: apply,
@@ -2992,35 +3012,14 @@ export class HostRuntimeStore {
     void observation.ready.then(apply).catch(() => undefined);
   }
 
-  /**
-   * Removes the `via:<originServerId>` route from hosts the origin no longer lists. A host with
-   * another connection keeps its profile; one that only had this route is removed like
-   * `removeHost`, minus the push revocation (the daemon that held the registration is gone).
-   */
-  private pruneUnlistedRoutes(originServerId: string, listedServerIds: ReadonlySet<string>): void {
-    const { profiles: next, removedServerIds } = removeRoutedConnectionsFromProfiles({
-      profiles: this.hosts,
-      originServerId,
-      listedServerIds,
-      // Connections this build can't read are the user's; they can't be shown, so keep the host.
-      retainServerIds: new Set(this.unreadableHosts.connectionsByServerId.keys()),
-    });
-    if (next === this.hosts) return;
-    for (const removedServerId of removedServerIds) {
-      this.onHostTrustReset(removedServerId);
-      this.unreadableHosts = forgetUnreadableHost(this.unreadableHosts, removedServerId);
-    }
-    this.setHostsAndSync(next);
-    // Fleet demand follows routes: hosts that lost their last one stop being observed.
+  /** Fleet demand follows routes: a host with no routed connection left stops being observed. */
+  private releaseFleetDemandWithoutRoute(): void {
     for (const [demandServerId, release] of this.fleetDirectoryDemand) {
-      const host = next.find((candidate) => candidate.serverId === demandServerId);
+      const host = this.hosts.find((candidate) => candidate.serverId === demandServerId);
       if (host?.connections.some((connection) => connection.type === "routed")) continue;
       release();
       this.fleetDirectoryDemand.delete(demandServerId);
     }
-    void this.persistHosts().catch((error) =>
-      console.error("[HostRuntime] Failed to persist host registry", error),
-    );
   }
 
   private syncSessionReplica(serverId: string, snapshot: HostRuntimeSnapshot): void {

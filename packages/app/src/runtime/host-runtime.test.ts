@@ -2899,7 +2899,11 @@ function fleetDirectory(
   };
 }
 
-async function setupFleet(initial: HostDirectory | Deferred<HostDirectory>, saved?: HostProfile[]) {
+async function setupFleet(
+  initial: HostDirectory | Deferred<HostDirectory>,
+  saved?: unknown[],
+  options?: { onHostTrustReset?: (serverId: string) => void },
+) {
   const origin = new FakeDaemonClient();
   origin.setConnectionState({ status: "connected" });
   origin.connectedHosts = true;
@@ -2912,9 +2916,11 @@ async function setupFleet(initial: HostDirectory | Deferred<HostDirectory>, save
         ]
       : [],
   );
+  let registryWrites = 0;
   const storage: HostRuntimeStorage = {
     getItem: async (key) => values.get(key) ?? null,
     setItem: async (key, value) => {
+      if (key === REGISTRY_KEY) registryWrites += 1;
       values.set(key, value);
     },
     removeItem: async (key) => {
@@ -2923,6 +2929,7 @@ async function setupFleet(initial: HostDirectory | Deferred<HostDirectory>, save
   };
   const store = new HostRuntimeStore({
     storage,
+    ...(options?.onHostTrustReset ? { onHostTrustReset: options.onHostTrustReset } : {}),
     deps: {
       createClient: ({ host }) =>
         (host.serverId === "srv_a" ? origin : new FakeDaemonClient()) as unknown as DaemonClient,
@@ -2953,7 +2960,21 @@ async function setupFleet(initial: HostDirectory | Deferred<HostDirectory>, save
     (JSON.parse(values.get(REGISTRY_KEY) ?? "[]") as Array<{ serverId: string }>).map(
       (entry) => entry.serverId,
     );
-  return { origin, store, host, released, acquired, savedServerIds };
+  const registryWriteCount = () => registryWrites;
+  const savedEntry = (serverId: string) =>
+    (JSON.parse(values.get(REGISTRY_KEY) ?? "[]") as Array<{ serverId: string }>).find(
+      (entry) => entry.serverId === serverId,
+    );
+  return {
+    origin,
+    store,
+    host,
+    released,
+    acquired,
+    savedServerIds,
+    registryWriteCount,
+    savedEntry,
+  };
 }
 
 function connectionIds(host: HostProfile | undefined): string[] {
@@ -3333,6 +3354,118 @@ describe("HostRuntimeStore", () => {
       expect(host("srv_a")).toBeDefined();
       await vi.waitFor(() => expect(savedServerIds()).not.toContain("srv_x"));
       expect(savedServerIds()).toEqual(expect.arrayContaining(["srv_a", "srv_y"]));
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
+  it("discovered host: writes the registry once for a directory that adds, updates, and prunes hosts", async () => {
+    const routeToA = { id: "via:srv_a", type: "routed", originServerId: "srv_a" } as const;
+    const directory = new Deferred<HostDirectory>();
+    const { store, host, registryWriteCount, savedServerIds } = await setupFleet(directory, [
+      makeHost({
+        serverId: "srv_a",
+        connections: [{ id: "direct:a:6767", type: "directTcp", endpoint: "a:6767" }],
+      }),
+      makeHost({
+        serverId: "srv_old",
+        label: "Gone",
+        connections: [routeToA],
+        preferredConnectionId: routeToA.id,
+      }),
+    ]);
+    try {
+      const before = registryWriteCount();
+      directory.resolve(
+        fleetDirectory([
+          { target: "x", label: "X" },
+          { target: "y", label: "Y" },
+          { target: "z", label: "Z" },
+        ]),
+      );
+      await vi.waitFor(() => expect(host("srv_z")).toBeDefined());
+      await vi.waitFor(() => expect(host("srv_old")).toBeUndefined());
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(registryWriteCount() - before).toBe(1);
+      expect(savedServerIds()).toEqual(
+        expect.arrayContaining(["srv_a", "srv_x", "srv_y", "srv_z"]),
+      );
+      expect(savedServerIds()).not.toContain("srv_old");
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
+  it("discovered host: keeps discovered hosts through a transient origin disconnect", async () => {
+    const { origin, store, host, savedServerIds, registryWriteCount } = await setupFleet(
+      fleetDirectory([{ target: "x", label: "Sandbox" }]),
+    );
+    try {
+      await vi.waitFor(() => expect(host("srv_x")).toBeDefined());
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const before = registryWriteCount();
+      origin.setConnectionState({ status: "disconnected", reason: "relay lost" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(host("srv_x")).toBeDefined();
+      origin.setConnectionState({ status: "connected" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(host("srv_x")).toBeDefined();
+      expect(savedServerIds()).toContain("srv_x");
+      expect(registryWriteCount()).toBe(before);
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
+  it("discovered host: resets host trust only for hosts removed with their last route", async () => {
+    const onHostTrustReset = vi.fn();
+    const { origin, store, host } = await setupFleet(
+      fleetDirectory([
+        { target: "x", label: "Sandbox" },
+        { target: "y", label: "Kept" },
+      ]),
+      undefined,
+      { onHostTrustReset },
+    );
+    try {
+      await vi.waitFor(() => expect(host("srv_y")).toBeDefined());
+      await store.upsertDirectConnection({ serverId: "srv_y", endpoint: "y:6767" });
+      origin.publishHostDirectory(fleetDirectory([]));
+      await vi.waitFor(() => expect(host("srv_x")).toBeUndefined());
+      expect(onHostTrustReset).toHaveBeenCalledTimes(1);
+      expect(onHostTrustReset).toHaveBeenCalledWith("srv_x");
+      expect(connectionIds(host("srv_y"))).toEqual(["direct:y:6767"]);
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
+  it("discovered host: keeps a host with connections this build cannot read when its route goes", async () => {
+    const routeToA = { id: "via:srv_a", type: "routed", originServerId: "srv_a" };
+    const directory = new Deferred<HostDirectory>();
+    const onHostTrustReset = vi.fn();
+    const { store, host, savedEntry } = await setupFleet(
+      directory,
+      [
+        makeHost({
+          serverId: "srv_a",
+          connections: [{ id: "direct:a:6767", type: "directTcp", endpoint: "a:6767" }],
+        }),
+        {
+          serverId: "srv_x",
+          label: "Has a future connection",
+          connections: [routeToA, futureConnection],
+          preferredConnectionId: routeToA.id,
+        },
+      ],
+      { onHostTrustReset },
+    );
+    try {
+      directory.resolve(fleetDirectory([]));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(host("srv_x")).toBeDefined();
+      expect(onHostTrustReset).not.toHaveBeenCalled();
+      expect(JSON.stringify(savedEntry("srv_x"))).toContain("futureKind");
     } finally {
       store.syncHosts([]);
     }

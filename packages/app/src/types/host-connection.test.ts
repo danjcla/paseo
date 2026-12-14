@@ -959,6 +959,28 @@ describe("routed host label and ephemeral discovery", () => {
     expect(cleared[0] && "ephemeral" in cleared[0]).toBe(false);
   });
 
+  it("clears the daemon label marker and ephemeral flag once the user saves any other connection", () => {
+    const first = discover([], "sandbox-1", { ephemeral: true });
+    expect(first[0]).toMatchObject({ labelSource: "daemon", ephemeral: true });
+    for (const saved of [directTcp, relay]) {
+      const { profiles } = upsertHostConnectionInProfiles({
+        profiles: first,
+        serverId: "srv_x",
+        connection: saved,
+      });
+      expect(profiles[0]).toMatchObject({ label: "sandbox-1" });
+      expect("labelSource" in (profiles[0] ?? {})).toBe(false);
+      expect("ephemeral" in (profiles[0] ?? {})).toBe(false);
+      const written = writeHostRegistry(profiles, { hosts: [], connectionsByServerId: new Map() });
+      const stored = JSON.parse(JSON.stringify(written)) as Array<Record<string, unknown>>;
+      expect(stored[0]).not.toHaveProperty("labelSource");
+      expect(stored[0]).not.toHaveProperty("ephemeral");
+      expect(readHostRegistry(stored).hosts[0]).toMatchObject({ label: "sandbox-1" });
+      // A later discovery cannot bring the flag back, and leaves the host as it is.
+      expect(discover(profiles, "sandbox-2", { ephemeral: true })[0]?.ephemeral).toBeUndefined();
+    }
+  });
+
   it("leaves ephemeral alone on a host with a saved connection", () => {
     const profile: HostProfile = {
       ...makeHost("srv_x"),
