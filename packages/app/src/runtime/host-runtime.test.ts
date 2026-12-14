@@ -170,8 +170,22 @@ class FakeDaemonClient {
     hosts: [],
   });
 
+  private readonly hostMessageReceivers = new Set<(message: SessionOutboundMessage) => void>();
+
   observeHosts() {
-    return subscriptionFixture(this.hostDirectory, () => () => {});
+    return subscriptionFixture(this.hostDirectory, (receive) => {
+      this.hostMessageReceivers.add(receive);
+      return () => this.hostMessageReceivers.delete(receive);
+    });
+  }
+
+  publishHostDirectory(directory: HostDirectory): void {
+    for (const receive of this.hostMessageReceivers) {
+      receive({
+        type: "hosts.changed",
+        payload: { subscriptionId: "fixture", directory },
+      } as SessionOutboundMessage);
+    }
   }
 
   public ownedSubscriptions = true;
@@ -2864,6 +2878,88 @@ async function readRegistry(storage: HostRuntimeStorage): Promise<unknown> {
   return raw === null ? null : JSON.parse(raw);
 }
 
+function fleetDirectory(
+  entries: Array<{ target: string; label: string | null; metadata?: Record<string, string> }>,
+): HostDirectory {
+  return {
+    self: { serverId: "srv_a", label: "A" },
+    hosts: entries.map(({ target, label, metadata }) => ({
+      registrationId: `reg_${target}`,
+      serverId: `srv_${target}`,
+      label,
+      source: { id: "user", key: target },
+      metadata: metadata ?? {},
+      enabled: true,
+      status: "online" as const,
+      targetDescription: `${target}:6767`,
+      lastOnlineAt: null,
+      nextRetryAt: null,
+      error: null,
+    })),
+  };
+}
+
+async function setupFleet(initial: HostDirectory | Deferred<HostDirectory>, saved?: HostProfile[]) {
+  const origin = new FakeDaemonClient();
+  origin.setConnectionState({ status: "connected" });
+  origin.connectedHosts = true;
+  origin.hostDirectory = initial instanceof Deferred ? initial.promise : Promise.resolve(initial);
+  const values = new Map<string, string>(
+    saved
+      ? [
+          [REGISTRY_KEY, JSON.stringify(saved)],
+          ["@paseo:e2e", "1"],
+        ]
+      : [],
+  );
+  const storage: HostRuntimeStorage = {
+    getItem: async (key) => values.get(key) ?? null,
+    setItem: async (key, value) => {
+      values.set(key, value);
+    },
+    removeItem: async (key) => {
+      values.delete(key);
+    },
+  };
+  const store = new HostRuntimeStore({
+    storage,
+    deps: {
+      createClient: ({ host }) =>
+        (host.serverId === "srv_a" ? origin : new FakeDaemonClient()) as unknown as DaemonClient,
+      connectToDaemon: async ({ host }) => ({
+        client: (host.serverId === "srv_a"
+          ? origin
+          : makeConnectedProbeClient(5)) as unknown as DaemonClient,
+        serverId: host.serverId,
+        hostname: host.label,
+      }),
+      getClientId: async () => "cid_fleet_sync",
+    },
+  });
+  const released: string[] = [];
+  const acquired: string[] = [];
+  vi.spyOn(store, "acquireDirectoryDemand").mockImplementation((serverId) => {
+    acquired.push(serverId);
+    return () => {
+      released.push(serverId);
+    };
+  });
+  if (saved) await store.boot();
+  else await store.upsertDirectConnection({ serverId: "srv_a", endpoint: "a:6767" });
+  await waitForHostOnline(store, "srv_a");
+  const host = (serverId: string) =>
+    store.getHosts().find((candidate) => candidate.serverId === serverId);
+  const savedServerIds = () =>
+    (JSON.parse(values.get(REGISTRY_KEY) ?? "[]") as Array<{ serverId: string }>).map(
+      (entry) => entry.serverId,
+    );
+  return { origin, store, host, released, acquired, savedServerIds };
+}
+
+function connectionIds(host: HostProfile | undefined): string[] {
+  return (host?.connections ?? []).map((connection) => connection.id);
+}
+
 describe("HostRuntimeStore", () => {
   function gatewayRecoveryFixture() {
     const parent = new FakeDaemonClient();
@@ -3101,6 +3197,146 @@ describe("HostRuntimeStore", () => {
       }
     },
   );
+
+  it("discovered host: adopts the daemon label, follows its renames, and keeps a name the user typed", async () => {
+    const { origin, store, host } = await setupFleet(
+      fleetDirectory([{ target: "x", label: "Sandbox 1" }]),
+    );
+    try {
+      await vi.waitFor(() => expect(host("srv_x")?.label).toBe("Sandbox 1"));
+      origin.publishHostDirectory(fleetDirectory([{ target: "x", label: "Sandbox 2" }]));
+      await vi.waitFor(() => expect(host("srv_x")?.label).toBe("Sandbox 2"));
+
+      await store.renameHost("srv_x", "My sandbox");
+      origin.publishHostDirectory(fleetDirectory([{ target: "x", label: "Sandbox 3" }]));
+      await Promise.resolve();
+      expect(host("srv_x")).toMatchObject({ label: "My sandbox" });
+      expect(host("srv_x")?.labelSource).toBeUndefined();
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
+  it("discovered host: does not rename a host that has a saved direct connection", async () => {
+    const { origin, store, host } = await setupFleet(
+      fleetDirectory([{ target: "x", label: "Sandbox 1" }]),
+    );
+    try {
+      await vi.waitFor(() => expect(host("srv_x")?.label).toBe("Sandbox 1"));
+      await store.upsertDirectConnection({ serverId: "srv_x", endpoint: "x:6767" });
+      origin.publishHostDirectory(fleetDirectory([{ target: "x", label: "Sandbox 2" }]));
+      await Promise.resolve();
+      expect(host("srv_x")?.label).toBe("Sandbox 1");
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
+  it("discovered host: records ephemeral metadata the origin publishes", async () => {
+    const { store, host } = await setupFleet(
+      fleetDirectory([
+        { target: "x", label: "Sandbox", metadata: { ephemeral: "true" } },
+        { target: "y", label: "Durable" },
+      ]),
+    );
+    try {
+      await vi.waitFor(() => expect(host("srv_y")).toBeDefined());
+      expect(host("srv_x")?.ephemeral).toBe(true);
+      expect(host("srv_y")?.ephemeral).toBeUndefined();
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
+  it("discovered host: removes a routed-only host the origin stops listing, and lets it return", async () => {
+    const { origin, store, host, released, acquired, savedServerIds } = await setupFleet(
+      fleetDirectory([
+        { target: "x", label: "Sandbox" },
+        { target: "y", label: "Durable" },
+      ]),
+    );
+    try {
+      await vi.waitFor(() => expect(host("srv_y")).toBeDefined());
+      expect(host("srv_x")).toBeDefined();
+      expect(savedServerIds()).toContain("srv_x");
+
+      origin.publishHostDirectory(fleetDirectory([{ target: "y", label: "Durable" }]));
+      await vi.waitFor(() => expect(host("srv_x")).toBeUndefined());
+      expect(released).toEqual(["srv_x"]);
+      expect(host("srv_y")).toBeDefined();
+      expect(host("srv_a")).toBeDefined();
+      await vi.waitFor(() => expect(savedServerIds()).not.toContain("srv_x"));
+      expect(store.getSnapshot("srv_x")).toBeNull();
+
+      origin.publishHostDirectory(
+        fleetDirectory([
+          { target: "x", label: "Sandbox again" },
+          { target: "y", label: "Durable" },
+        ]),
+      );
+      await vi.waitFor(() => expect(host("srv_x")?.label).toBe("Sandbox again"));
+      expect(acquired.filter((serverId) => serverId === "srv_x")).toHaveLength(2);
+      expect(released).toEqual(["srv_x"]);
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
+  it("discovered host: drops only the origin's route from a host that has a saved connection", async () => {
+    const { origin, store, host, released } = await setupFleet(
+      fleetDirectory([{ target: "x", label: "Sandbox" }]),
+    );
+    try {
+      await vi.waitFor(() => expect(host("srv_x")).toBeDefined());
+      await store.upsertDirectConnection({ serverId: "srv_x", endpoint: "x:6767" });
+      expect(host("srv_x")?.preferredConnectionId).toBe("via:srv_a");
+
+      origin.publishHostDirectory(fleetDirectory([]));
+      await vi.waitFor(() => expect(connectionIds(host("srv_x"))).toEqual(["direct:x:6767"]));
+      expect(host("srv_x")?.preferredConnectionId).toBe("direct:x:6767");
+      expect(released).toEqual(["srv_x"]);
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
+  it("discovered host: prunes a route saved by an earlier session only against the origin's own directory", async () => {
+    const routeToA = { id: "via:srv_a", type: "routed", originServerId: "srv_a" } as const;
+    const directory = new Deferred<HostDirectory>();
+    const { store, host, savedServerIds } = await setupFleet(directory, [
+      makeHost({
+        serverId: "srv_a",
+        connections: [{ id: "direct:a:6767", type: "directTcp", endpoint: "a:6767" }],
+      }),
+      makeHost({
+        serverId: "srv_x",
+        label: "Stale sandbox",
+        connections: [routeToA],
+        preferredConnectionId: routeToA.id,
+      }),
+      makeHost({
+        serverId: "srv_y",
+        label: "Still there",
+        connections: [routeToA],
+        preferredConnectionId: routeToA.id,
+      }),
+    ]);
+    try {
+      // The origin is online but has not published a directory yet.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(host("srv_x")).toBeDefined();
+      expect(host("srv_y")).toBeDefined();
+
+      directory.resolve(fleetDirectory([{ target: "y", label: "Still there" }]));
+      await vi.waitFor(() => expect(host("srv_x")).toBeUndefined());
+      expect(host("srv_y")).toBeDefined();
+      expect(host("srv_a")).toBeDefined();
+      await vi.waitFor(() => expect(savedServerIds()).not.toContain("srv_x"));
+      expect(savedServerIds()).toEqual(expect.arrayContaining(["srv_a", "srv_y"]));
+    } finally {
+      store.syncHosts([]);
+    }
+  });
 
   it.each(["active", "inactive", "background"] as const)(
     "keeps reconnect enabled through inactive/background and resumes immediately (mounted %s)",

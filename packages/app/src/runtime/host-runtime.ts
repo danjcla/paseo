@@ -23,6 +23,7 @@ import {
   forgetUnreadableHost,
   pinRelayProtectedSecurityInProfiles,
   readHostRegistry,
+  removeRoutedConnectionsFromProfiles,
   upsertHostConnectionInProfiles,
   registryHasConnection,
   relayConnectionFromOffer,
@@ -1939,6 +1940,8 @@ export class HostRuntimeController {
 }
 
 const REGISTRY_STORAGE_KEY = "@paseo:daemon-registry";
+/** Host metadata key (`paseo host add --metadata ephemeral=true`) that marks a sandbox-style host. */
+const HOST_EPHEMERAL_METADATA_KEY = "ephemeral";
 const LOCALHOST_FALLBACK_ENDPOINT = "localhost:6767";
 const DEFAULT_LOCALHOST_BOOTSTRAP_TIMEOUT_MS = 2500;
 const DEFAULT_PASSWORD_SUBMIT_TIMEOUT_MS = 10_000;
@@ -2622,7 +2625,11 @@ export class HostRuntimeStore {
   }
 
   async renameHost(serverId: string, label: string): Promise<void> {
-    await this.updateHost(serverId, (host) => ({ ...host, label }));
+    // A name the user typed belongs to them: the origin daemon's label stops replacing it.
+    await this.updateHost(serverId, ({ labelSource: _labelSource, ...host }) => ({
+      ...host,
+      label,
+    }));
   }
 
   async setHostPassword(serverId: string, password: string): Promise<void> {
@@ -2944,14 +2951,19 @@ export class HostRuntimeStore {
     )
       return;
     const observation = client.observeHosts();
+    // Every call carries a directory the connected origin published, so it is authoritative for
+    // which hosts that origin routes to. A disconnect or a missing snapshot never prunes.
     const apply = (directory: HostDirectory) => {
       if (this.hostObservations.get(serverId)?.client !== client) return;
+      const listedServerIds = new Set<string>();
       for (const target of directory.hosts) {
         if (!target.serverId || target.serverId === serverId) continue;
+        listedServerIds.add(target.serverId);
         const { profiles: next } = upsertHostConnectionInProfiles({
           profiles: this.hosts,
           serverId: target.serverId,
           label: target.label ?? undefined,
+          ephemeral: target.metadata[HOST_EPHEMERAL_METADATA_KEY] === "true",
           connection: {
             id: `via:${serverId}`,
             type: "routed",
@@ -2968,6 +2980,7 @@ export class HostRuntimeStore {
             this.acquireDirectoryDemand(target.serverId),
           );
       }
+      this.pruneUnlistedRoutes(serverId, listedServerIds);
     };
     const unsubscribe = observation.subscribe({
       snapshot: apply,
@@ -2977,6 +2990,37 @@ export class HostRuntimeStore {
     });
     this.hostObservations.set(serverId, { client, observation, unsubscribe });
     void observation.ready.then(apply).catch(() => undefined);
+  }
+
+  /**
+   * Removes the `via:<originServerId>` route from hosts the origin no longer lists. A host with
+   * another connection keeps its profile; one that only had this route is removed like
+   * `removeHost`, minus the push revocation (the daemon that held the registration is gone).
+   */
+  private pruneUnlistedRoutes(originServerId: string, listedServerIds: ReadonlySet<string>): void {
+    const { profiles: next, removedServerIds } = removeRoutedConnectionsFromProfiles({
+      profiles: this.hosts,
+      originServerId,
+      listedServerIds,
+      // Connections this build can't read are the user's; they can't be shown, so keep the host.
+      retainServerIds: new Set(this.unreadableHosts.connectionsByServerId.keys()),
+    });
+    if (next === this.hosts) return;
+    for (const removedServerId of removedServerIds) {
+      this.onHostTrustReset(removedServerId);
+      this.unreadableHosts = forgetUnreadableHost(this.unreadableHosts, removedServerId);
+    }
+    this.setHostsAndSync(next);
+    // Fleet demand follows routes: hosts that lost their last one stop being observed.
+    for (const [demandServerId, release] of this.fleetDirectoryDemand) {
+      const host = next.find((candidate) => candidate.serverId === demandServerId);
+      if (host?.connections.some((connection) => connection.type === "routed")) continue;
+      release();
+      this.fleetDirectoryDemand.delete(demandServerId);
+    }
+    void this.persistHosts().catch((error) =>
+      console.error("[HostRuntime] Failed to persist host registry", error),
+    );
   }
 
   private syncSessionReplica(serverId: string, snapshot: HostRuntimeSnapshot): void {
