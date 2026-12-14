@@ -5,7 +5,7 @@ import {
   formatAgentMessage,
   formatSystemNotificationPrompt,
 } from "./agent-messages/index.js";
-import { expect, test, vi, onTestFinished } from "vitest";
+import { describe, expect, test, vi, onTestFinished } from "vitest";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7135,6 +7135,107 @@ test("a queued user title lock prevents a combined update from touching settings
   expect(settingAttempted).not.toHaveBeenCalled();
   expect(manager.getAgent(id)?.config.model).toBe("initial");
   expect(await storage.get(id)).toMatchObject({ title: "My title", titleSource: "user" });
+});
+
+describe("settings updates on a stored agent that is not loaded", () => {
+  async function closedAgent(options: { archive?: boolean } = {}) {
+    const workdir = mkdtempSync(join(tmpdir(), "agent-manager-closed-settings-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const manager = new AgentManager({
+      clients: { codex: new TestAgentClient() },
+      registry: storage,
+      logger,
+    });
+    onTestFinished(async () => {
+      await manager.flush();
+      await storage.flush();
+      rmSync(workdir, { recursive: true, force: true });
+    });
+    const { id } = await manager.createAgent(
+      { provider: "codex", cwd: workdir, modeId: "plan", model: "gpt-5.2-codex" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    if (options.archive) await manager.archiveAgent(id);
+    else await manager.closeAgent(id);
+    await manager.flush();
+    expect(manager.getAgent(id)).toBeNull();
+    return { manager, storage, id };
+  }
+
+  test("loads the agent and applies mode, model, and thinking changes", async () => {
+    const { manager, storage, id } = await closedAgent();
+
+    await manager.setAgentMode(id, "build");
+    expect(manager.getAgent(id)?.currentModeId).toBe("build");
+    await manager.setAgentModel(id, "gpt-5.4");
+    await manager.setAgentThinkingOption(id, "high");
+    await manager.flush();
+
+    expect(await storage.get(id)).toMatchObject({
+      lastModeId: "build",
+      config: { model: "gpt-5.4", thinkingOptionId: "high" },
+    });
+  });
+
+  test("loads the agent for a combined update that asks for it", async () => {
+    const { manager, storage, id } = await closedAgent();
+
+    await manager.withAgentUpdate(
+      id,
+      async (ops) => {
+        await ops.setAgentMode("build");
+        await ops.setAgentModel("gpt-5.4");
+        await ops.updateAgentMetadata({ title: "Renamed", labels: { role: "worker" } });
+      },
+      { loadForSettings: true },
+    );
+    await manager.flush();
+
+    expect(manager.getAgent(id)?.currentModeId).toBe("build");
+    expect(await storage.get(id)).toMatchObject({
+      title: "Renamed",
+      labels: { role: "worker" },
+      config: { model: "gpt-5.4" },
+    });
+  });
+
+  test("a metadata-only update does not load the agent", async () => {
+    const { manager, storage, id } = await closedAgent();
+
+    await manager.withAgentUpdate(id, (ops) => ops.updateAgentMetadata({ labels: { a: "b" } }), {
+      loadForSettings: false,
+    });
+
+    expect(manager.getAgent(id)).toBeNull();
+    expect((await storage.get(id))?.labels).toMatchObject({ a: "b" });
+  });
+
+  test("refuses an archived agent without loading it", async () => {
+    const { manager, id } = await closedAgent({ archive: true });
+
+    await expect(manager.setAgentMode(id, "build")).rejects.toThrow(`Agent is archived: ${id}`);
+    await expect(
+      manager.withAgentUpdate(id, (ops) => ops.setAgentModel("gpt-5.4"), {
+        loadForSettings: true,
+      }),
+    ).rejects.toThrow(`Agent is archived: ${id}`);
+    expect(manager.getAgent(id)).toBeNull();
+  });
+
+  test("still reports an agent that does not exist", async () => {
+    const { manager } = await closedAgent();
+    const missing = "00000000-0000-4000-8000-0000000000ff";
+
+    await expect(manager.setAgentMode(missing, "build")).rejects.toThrow(
+      `Unknown agent '${missing}'`,
+    );
+    await expect(
+      manager.withAgentUpdate(missing, (ops) => ops.setAgentMode("build"), {
+        loadForSettings: true,
+      }),
+    ).rejects.toThrow(`Unknown agent '${missing}'`);
+  });
 });
 
 test("persists live mode, model, and thinking changes without an external snapshot subscriber", async () => {

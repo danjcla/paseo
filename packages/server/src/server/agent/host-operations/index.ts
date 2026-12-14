@@ -73,6 +73,8 @@ export interface HostOperations {
   getStatus: HostOperation;
   getActivity: HostOperation;
   listAgents: HostOperation;
+  archiveAgent: HostOperation;
+  updateAgent: HostOperation;
 }
 /** Connection authority at the host boundary, independent of child lifecycle. */
 export class HostObservationError extends Error {
@@ -215,6 +217,22 @@ const remoteCreate = z
         thinkingOptionId: z.string().optional(),
         features: z.record(z.string(), z.unknown()).optional(),
       })
+      .optional(),
+  })
+  .strict();
+const remoteUpdate = z
+  .object({
+    agentId: z.string().min(1),
+    name: z.string().optional(),
+    labels: z.record(z.string(), z.string()).optional(),
+    settings: z
+      .object({
+        modeId: z.string().optional(),
+        model: z.string().nullable().optional(),
+        thinkingOptionId: z.string().nullable().optional(),
+        features: z.record(z.string(), z.unknown()).optional(),
+      })
+      .strict()
       .optional(),
   })
   .strict();
@@ -523,6 +541,37 @@ export function createHostResolver(input: {
               ),
               currentModeId: agent.currentModeId,
             });
+          },
+          async archiveAgent(args) {
+            const requestedId = args.agentId as string;
+            // The destination resolves ID prefixes, as the local tool does.
+            const agent = (await client.fetchAgent(requestedId))?.agent;
+            if (!agent) throw new Error(`Agent ${requestedId} not found`);
+            await client.archiveAgent(agent.id);
+            return result({ success: true });
+          },
+          async updateAgent(args) {
+            const { agentId: requestedId, name, labels, settings } = remoteUpdate.parse(args);
+            input.callerPolicy.assertMutableLabels(labels);
+            const agent = (await client.fetchAgent(requestedId))?.agent;
+            if (!agent) throw new Error(`Agent ${requestedId} not found`);
+            const agentId = agent.id;
+            // Settings first, as on the local host, so a refused setting leaves the metadata alone.
+            // The destination loads an agent that is not running before it applies a setting.
+            if (settings?.modeId !== undefined) await client.setAgentMode(agentId, settings.modeId);
+            if (settings?.model !== undefined) await client.setAgentModel(agentId, settings.model);
+            if (settings?.thinkingOptionId !== undefined) {
+              await client.setAgentThinkingOption(agentId, settings.thinkingOptionId);
+            }
+            if (settings?.features) await client.setAgentOptions(agentId, settings.features);
+            const title = name?.trim();
+            if (title || (labels && Object.keys(labels).length > 0)) {
+              await client.updateAgent(agentId, {
+                ...(title ? { name: title } : {}),
+                ...(labels ? { labels } : {}),
+              });
+            }
+            return result({ success: true });
           },
           async listAgents(args) {
             const parsed = parseListAgentsArgs(args);
