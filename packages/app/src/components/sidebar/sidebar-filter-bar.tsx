@@ -46,10 +46,11 @@ export const SidebarFilterBar = memo(function SidebarFilterBar({
 
 const styles = StyleSheet.create((theme) => ({
   // Aligns horizontally with the sidebar list's `spacing[2]` row rail.
+  // Zero bottom padding avoids doubling the workspace list's own top inset.
   desktopContainer: {
     paddingHorizontal: theme.spacing[2],
     paddingTop: theme.spacing[2],
-    paddingBottom: theme.spacing[1],
+    paddingBottom: 0,
   },
   // Fixed height across pointer (28pt) and touch (32pt) sm controls so pointer<->touch
   // transitions in compact mode never shift the Workspaces header below.
