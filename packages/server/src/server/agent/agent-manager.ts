@@ -5455,6 +5455,15 @@ export class AgentManager {
    * is left to the update to report; an archived agent is refused.
    */
   private async ensureLoadedForSettingsUpdate(agentId: string): Promise<void> {
+    // A close, idle collection or archive keeps the agent listed until it ends, so wait for it
+    // before trusting the live entry.
+    if (
+      this.inFlightAgentCloses.has(agentId) ||
+      this.collectingRuntimes.has(agentId) ||
+      this.lifecycleMutationTails.get(agentId)?.archive
+    ) {
+      await this.waitForAgentClose(agentId);
+    }
     if (this.agents.has(agentId)) return;
     const registry = this.registry;
     if (!registry || !(await registry.get(agentId))) return;
@@ -5475,7 +5484,11 @@ export class AgentManager {
     run: (ops: AgentUpdateOperations) => Promise<T>,
     options?: { loadForSettings?: boolean },
   ): Promise<T> {
-    if (options?.loadForSettings) await this.ensureLoadedForSettingsUpdate(agentId);
+    if (options?.loadForSettings) {
+      // Before loading: the load waits out a provider switch, which would hide it from the check.
+      this.assertSettingsMutationAllowedDuringSwitch(agentId);
+      await this.ensureLoadedForSettingsUpdate(agentId);
+    }
     return this.runLifecycleMutation(agentId, () => {
       const updateSetting = <TResult>(update: () => Promise<TResult>): Promise<TResult> => {
         this.assertSettingsMutationAllowedDuringSwitch(agentId);

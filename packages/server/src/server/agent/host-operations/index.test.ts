@@ -1429,3 +1429,74 @@ test("remote updateAgent reports an unknown agent and rejects unknown settings k
   ).rejects.toThrow();
   expect(fns.updateAgent).not.toHaveBeenCalled();
 });
+
+test("remote updateAgent refuses a locked title before any setting changes", async () => {
+  const { client, fns } = fakeAgentClient({
+    fetchAgent: vi.fn(async () => ({
+      agent: { id: "agent_full", title: "Mine", titleSource: "user" },
+    })),
+  });
+
+  await expect(
+    remoteResolver(client).use("srv_remote", (host) =>
+      host.updateAgent(
+        { agentId: "agent_pre", name: "Tool title", settings: { modeId: "plan" } },
+        {} as never,
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "title_locked" });
+  expect(fns.setAgentMode).not.toHaveBeenCalled();
+  expect(fns.updateAgent).not.toHaveBeenCalled();
+});
+
+test("remote updateAgent leaves a locked title to the destination when no setting changes", async () => {
+  const { client, fns } = fakeAgentClient({
+    fetchAgent: vi.fn(async () => ({
+      agent: { id: "agent_full", title: "Mine", titleSource: "user" },
+    })),
+  });
+
+  await remoteResolver(client).use("srv_remote", (host) =>
+    host.updateAgent({ agentId: "agent_pre", name: "Tool title", settings: {} }, {} as never),
+  );
+
+  expect(fns.setAgentMode).not.toHaveBeenCalled();
+  expect(fns.updateAgent).toHaveBeenCalledWith("agent_full", { name: "Tool title" });
+});
+
+test("remote updateAgent with empty settings and no metadata changes nothing", async () => {
+  const { client, calls } = fakeAgentClient();
+
+  const response = await remoteResolver(client).use("srv_remote", (host) =>
+    host.updateAgent({ agentId: "agent_pre", settings: {} }, {} as never),
+  );
+
+  expect(calls).toEqual([]);
+  expect(response.structuredContent).toEqual({ success: true });
+});
+
+test("a caller locked to its working directory cannot archive or update on a remote host", async () => {
+  const { client, fns } = fakeAgentClient();
+  const locked = createHostResolver({
+    serverId: "origin",
+    callerAgentId: "caller",
+    caller: () => null,
+    callerPolicy: { assertMutableLabels() {} },
+    lockedCwd: "/repo/locked",
+    local: {} as HostOperations,
+    hosts: () => ({
+      directory: async () => ({ self: { serverId: "origin", label: "Origin" }, hosts: [] }),
+      use: (_serverId, action) => action(client),
+    }),
+  });
+
+  await expect(
+    locked.use("srv_remote", (host) => host.archiveAgent({ agentId: "agent_pre" }, {} as never)),
+  ).rejects.toThrow("restricted to its local working directory");
+  await expect(
+    locked.use("srv_remote", (host) =>
+      host.updateAgent({ agentId: "agent_pre", name: "x" }, {} as never),
+    ),
+  ).rejects.toThrow("restricted to its local working directory");
+  expect(fns.fetchAgent).not.toHaveBeenCalled();
+});

@@ -7,6 +7,7 @@ import type { AgentMessageReceipt } from "../agent-messages/delivery.js";
 import { TOP_LEVEL_QUEUED_PROMPT_GUIDANCE } from "../agent-messages/guidance.js";
 import {
   createHostResolver,
+  changesAgentSettings,
   HostOperationRejectedError,
   type HostOperation,
   type HostOperations,
@@ -2980,9 +2981,10 @@ function createToolCatalog(
       };
       if (typeof agentManager.withAgentUpdate === "function") {
         // A setting applies to a provider session, so a stored agent that is not loaded loads first.
-        await agentManager.withAgentUpdate(agentId, update, {
-          loadForSettings: settings !== undefined,
-        });
+        const changesSettings = changesAgentSettings(settings);
+        // Refuse a locked title on the stored record first, so it does not wake a closed agent.
+        if (name?.trim() && changesSettings) await agentManager.assertTitleWritable(agentId);
+        await agentManager.withAgentUpdate(agentId, update, { loadForSettings: changesSettings });
       } else {
         await update({
           assertTitleWritable: () => agentManager.assertTitleWritable(agentId),

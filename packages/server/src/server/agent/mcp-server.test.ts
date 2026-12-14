@@ -6701,6 +6701,109 @@ describe("update_agent MCP tool", () => {
     }
   });
 
+  it("sets the mode of a persisted session that is not loaded with set_agent_mode", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-set-mode-closed-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const manager = new AgentManager({
+      clients: createTestAgentClients(),
+      registry: storage,
+      logger,
+    });
+    try {
+      const { id } = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+        workspaceId: undefined,
+      });
+      await manager.closeAgent(id);
+      await manager.flush();
+      const server = await createAgentMcpServer({
+        agentManager: manager,
+        agentStorage: storage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        logger,
+      });
+
+      await expect(
+        registeredTool(server, "set_agent_mode").handler({ agentId: id, modeId: "plan" }),
+      ).resolves.toMatchObject({ structuredContent: { success: true, newMode: "plan" } });
+      expect(manager.getAgent(id)).toMatchObject({ currentModeId: "plan" });
+    } finally {
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+
+  it("applies feature settings to a persisted session that is not loaded", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-update-features-closed-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const manager = new AgentManager({
+      clients: createTestAgentClients(),
+      registry: storage,
+      logger,
+    });
+    try {
+      const { id } = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+        workspaceId: undefined,
+      });
+      await manager.closeAgent(id);
+      await manager.flush();
+      const server = await createAgentMcpServer({
+        agentManager: manager,
+        agentStorage: storage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        logger,
+      });
+
+      await registeredTool(server, "update_agent").handler({
+        agentId: id,
+        settings: { features: { web_search: true } },
+      });
+      await manager.flush();
+
+      expect(manager.getAgent(id)).not.toBeNull();
+      expect((await storage.get(id))?.config?.providerOptions).toMatchObject({ web_search: true });
+    } finally {
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+
+  it("does not wake a closed agent for empty settings or a locked title", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "mcp-update-no-wake-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const manager = new AgentManager({
+      clients: createTestAgentClients(),
+      registry: storage,
+      logger,
+    });
+    try {
+      const { id } = await manager.createAgent(
+        { provider: "codex", cwd: workdir, title: "Mine" },
+        undefined,
+        { workspaceId: undefined },
+      );
+      await manager.setTitle(id, "My locked title", { source: "user" });
+      await manager.closeAgent(id);
+      await manager.flush();
+      const server = await createAgentMcpServer({
+        agentManager: manager,
+        agentStorage: storage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        logger,
+      });
+      const tool = registeredTool(server, "update_agent");
+
+      await expect(
+        tool.handler({ agentId: id, labels: { role: "worker" }, settings: {} }),
+      ).resolves.toMatchObject({ structuredContent: { success: true } });
+      expect(manager.getAgent(id)).toBeNull();
+
+      await expect(
+        tool.handler({ agentId: id, name: "Tool title", settings: { modeId: "plan" } }),
+      ).rejects.toMatchObject({ code: "title_locked" });
+      expect(manager.getAgent(id)).toBeNull();
+    } finally {
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+
   it("refuses settings for an archived agent and an unknown agent", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "mcp-update-archived-"));
     const storage = new AgentStorage(join(workdir, "agents"), logger);
@@ -6850,6 +6953,38 @@ describe("archive_agent and update_agent connected-host routing", () => {
 
     expect(response).toMatchObject({ isError: true });
     expect(remote.updateAgent).not.toHaveBeenCalled();
+  });
+
+  it("refuses a remote archive or update for a caller locked to its working directory", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const use = vi.fn();
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      logger,
+      serverId: "srv_local",
+      callerAgentId: "caller-1",
+      resolveCallerContext: () => ({ lockedCwd: "/repo/locked" }) as never,
+      hosts: () =>
+        ({
+          directory: async () => ({ self: { serverId: "srv_local", label: "Local" }, hosts: [] }),
+          use,
+        }) as never,
+    });
+
+    for (const [name, input] of [
+      ["archive_agent", { agentId: "a" }],
+      ["update_agent", { agentId: "a", name: "x" }],
+    ] as const) {
+      const response = await registeredTool(server, name).handler({
+        serverId: "srv_remote",
+        ...input,
+      });
+      expect(response).toMatchObject({ isError: true });
+      expect(JSON.stringify(response)).toContain("restricted to its local working directory");
+    }
+    expect(use).not.toHaveBeenCalled();
   });
 
   it("runs locally when serverId is omitted or names this daemon", async () => {

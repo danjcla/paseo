@@ -36,6 +36,7 @@ import {
   type BackgroundCaller,
 } from "../create-agent/intent.js";
 import { applyRecordPatch } from "../../record-patch.js";
+import { isTitleLocked, TitleLockedError } from "../../title-history.js";
 import {
   PaseoToolInputError,
   type PaseoToolExecutionContext,
@@ -236,6 +237,32 @@ const remoteUpdate = z
       .optional(),
   })
   .strict();
+type RemoteUpdateSettings = z.infer<typeof remoteUpdate>["settings"];
+
+/** Whether an update carries a setting to apply, as opposed to none or an empty `settings`. */
+export function changesAgentSettings(settings: RemoteUpdateSettings): boolean {
+  return (
+    settings !== undefined &&
+    (settings.modeId !== undefined ||
+      settings.model !== undefined ||
+      settings.thinkingOptionId !== undefined ||
+      settings.features !== undefined)
+  );
+}
+
+async function applyRemoteSettings(
+  client: DaemonClient,
+  agentId: string,
+  settings: RemoteUpdateSettings,
+): Promise<void> {
+  if (settings?.modeId !== undefined) await client.setAgentMode(agentId, settings.modeId);
+  if (settings?.model !== undefined) await client.setAgentModel(agentId, settings.model);
+  if (settings?.thinkingOptionId !== undefined) {
+    await client.setAgentThinkingOption(agentId, settings.thinkingOptionId);
+  }
+  if (settings?.features) await client.setAgentOptions(agentId, settings.features);
+}
+
 const result = (structuredContent: unknown): PaseoToolResult => ({
   content: [],
   structuredContent,
@@ -556,14 +583,19 @@ export function createHostResolver(input: {
             const agent = (await client.fetchAgent(requestedId))?.agent;
             if (!agent) throw new Error(`Agent ${requestedId} not found`);
             const agentId = agent.id;
+            // As on the local host, a locked title refuses the update before any setting changes.
+            // A destination too old to report the title source still refuses the rename itself.
+            if (
+              name?.trim() &&
+              changesAgentSettings(settings) &&
+              agent.title &&
+              isTitleLocked(agent, { source: "automation" })
+            ) {
+              throw new TitleLockedError(agent.title);
+            }
             // Settings first, as on the local host, so a refused setting leaves the metadata alone.
             // The destination loads an agent that is not running before it applies a setting.
-            if (settings?.modeId !== undefined) await client.setAgentMode(agentId, settings.modeId);
-            if (settings?.model !== undefined) await client.setAgentModel(agentId, settings.model);
-            if (settings?.thinkingOptionId !== undefined) {
-              await client.setAgentThinkingOption(agentId, settings.thinkingOptionId);
-            }
-            if (settings?.features) await client.setAgentOptions(agentId, settings.features);
+            await applyRemoteSettings(client, agentId, settings);
             const title = name?.trim();
             if (title || (labels && Object.keys(labels).length > 0)) {
               await client.updateAgent(agentId, {
