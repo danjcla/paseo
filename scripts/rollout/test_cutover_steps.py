@@ -355,10 +355,17 @@ class T(unittest.TestCase):
         self.assertEqual(pins['new_fork_build'], 'djbclark fork 13')
         self.assertTrue(pins['old_update_feed'])
         self.assertEqual(pins['shipit_state_sha'], '2bae296b3f81743826cfd94a0431314f1ceda576d1b9e49d96d91fa0ae5208b5')
-        self.assertEqual(pins['pending_names'], ['Paseo-0.19.3-arm64.zip', 'current.blockmap', 'update-info.json'])
+        self.assertEqual(pins['zip_sha'], 'c0b7713bdc25b6765322e9e2fcd287ef8f1f9773636d1d7dcab9e534b5f0dc53')
+        self.assertEqual(pins['zip_size'], 206603047)
+        self.assertEqual(pins['new_asar_sha'], 'eca2b5693ef5f746186c230bfb2cdd394b2737080418d2fe19aeb638a1ea9d45')
+        self.assertEqual(pins['new_cdhash'], 'bc0e3209205ea58384755f71f1f8de4a5fa079a8')
+        self.assertEqual(pins['pending_names'], [])
+        self.assertIsNone(pins['pending_sha'])
+        self.assertIsNone(pins['pending_info_sha'])
+        self.assertEqual(pins['pending_extra_sha256'], {})
         self.assertEqual(cs.ROLLBACK_COPY_REL, pathlib.Path('.local/state/paseo-rollback/20261205-vendor-0.19.1/Paseo.app'))
         new_pins = [pins[key] for key in ('zip_sha', 'zip_size', 'new_cdhash', 'new_asar_sha')]
-        self.assertTrue(all(new_pins) or all(pin is None for pin in new_pins))
+        self.assertTrue(all(new_pins))
         self.assertNotIn(cs.sha_file(HERE / 'cutover_steps.py'), cs.RUNBOOK.read_text())
 
     def test_real_modes_bind_the_correct_vendor_and_rollback_copy(self):
@@ -377,7 +384,10 @@ class T(unittest.TestCase):
                 self.assertEqual(ctx.expect['new_version'], '0.21.1')
                 self.assertEqual(ctx.rollback_copy, ctx.home / rollback)
                 self.assertEqual(ctx.expect['pending_name'], 'Paseo-0.19.3-arm64.zip')
-                self.assertIn('current.blockmap', ctx.expect['pending_extra_sha256'])
+                self.assertEqual(ctx.expect['pending_names'], [])
+                self.assertIsNone(ctx.expect['pending_sha'])
+                self.assertIsNone(ctx.expect['pending_info_sha'])
+                self.assertEqual(ctx.expect['pending_extra_sha256'], {})
         self.assertNotEqual(cs.EXPECT_REAL['old_cdhash'], cs.EXPECT_MAC['old_cdhash'])
         self.assertNotEqual(cs.EXPECT_REAL['shipit_state_sha'], cs.EXPECT_MAC['shipit_state_sha'])
 
@@ -407,9 +417,14 @@ class T(unittest.TestCase):
 
     def test_mac_profile_pins_its_own_cache_and_blocks_drift(self):
         ctx = cs.Ctx.for_test(self.f.root)
+        ctx.expect.update(cs.EXPECT_REAL)
         ctx.expect.update(cs.EXPECT_MAC)
         for entry in ctx.pending_dir.iterdir():
             entry.unlink()
+        self.assertTrue(cs.pending_matches_expected(ctx, cs.pending_facts(ctx)))
+        (ctx.pending_dir / 'unexpected.zip').write_bytes(b'drift')
+        self.assertFalse(cs.pending_matches_expected(ctx, cs.pending_facts(ctx)))
+        (ctx.pending_dir / 'unexpected.zip').unlink()
         expected = {
             ctx.expect["pending_name"]: b"mac pending",
             "current.blockmap": b"mac map",
@@ -417,6 +432,7 @@ class T(unittest.TestCase):
         }
         for name, content in expected.items():
             (ctx.pending_dir / name).write_bytes(content)
+        ctx.expect["pending_names"] = sorted(expected)
         ctx.expect["pending_sha"] = sha(expected[ctx.expect["pending_name"]])
         ctx.expect["pending_info_sha"] = sha(expected["update-info.json"])
         ctx.expect["pending_extra_sha256"] = {"current.blockmap": sha(expected["current.blockmap"])}
@@ -1627,7 +1643,7 @@ class T(unittest.TestCase):
         f = self.f; f.set_procs([]); self.record_stopped(); self.ok(self.apply('snapshot'))
         f.write_cdhashes(by_exe={sha(f.new_exe): 'cd' * 20})
         rc, out = self.apply('stage')
-        self.assertEqual(rc, 1, out); self.assertIn('FAIL CDHash equals the pinned fork 11 (0.19.3) CDHash', out)
+        self.assertEqual(rc, 1, out); self.assertIn('FAIL CDHash equals the pinned fork 13 (0.21.1) CDHash', out)
         self.assertFalse((self.run_dir / 'stage.done.json').exists())
         shutil.rmtree(self.run_dir / 'stage'); (self.run_dir / cs.STAGE_ZIP_NAME).unlink()
         f.write_cdhashes()
@@ -1699,13 +1715,26 @@ class T(unittest.TestCase):
                         zi.external_attr = (stat.S_IFLNK | 0o777) << 16
                     z.writestr(zi, data)
             return p
-        good = [('Paseo.app/Contents/Info.plist', b'x', False), ('Paseo.app/Contents/link', 'Info.plist', True)]
+        good = [
+            ('Paseo.app/Contents/Info.plist', b'x', False),
+            ('Paseo.app/Contents/link', 'Info.plist', True),
+            ('__MACOSX/', b'', False),
+            ('__MACOSX/Paseo.app/', b'', False),
+            ('__MACOSX/Paseo.app/Contents/', b'', False),
+            ('__MACOSX/Paseo.app/Contents/._Info.plist', b'ad', False),
+        ]
         self.assertEqual(cs.zip_entry_problems(mk('good.zip', good)), [])
         self.assertEqual(cs.zip_entry_problems(f.zip), [])
         for label, e in (('dotdot', ('Paseo.app/../evil', b'x', False)), ('absolute', ('/tmp/evil', b'x', False)),
                          ('outside prefix', ('Other.app/x', b'x', False)), ('backslash', ('Paseo.app\\..\\x', b'x', False)),
                          ('symlink escape', ('Paseo.app/Contents/l', '../../../etc', True)),
-                         ('absolute symlink', ('Paseo.app/Contents/l', '/etc/passwd', True))):
+                         ('absolute symlink', ('Paseo.app/Contents/l', '/etc/passwd', True)),
+                         ('macosx outside app', ('__MACOSX/Other.app/._x', b'ad', False)),
+                         ('macosx non appledouble', ('__MACOSX/Paseo.app/Contents/evil.txt', b'x', False)),
+                         ('macosx symlink', ('__MACOSX/Paseo.app/Contents/._l', 'Info.plist', True)),
+                         ('macosx parent escape', ('__MACOSX/Paseo.app/._..', b'ad', False)),
+                         ('macosx dot escape', ('__MACOSX/Paseo.app/._.', b'ad', False)),
+                         ('macosx under symlink', ('__MACOSX/Paseo.app/Contents/link/._x', b'ad', False))):
             self.assertNotEqual(cs.zip_entry_problems(mk(f'{label}.zip', good + [e])), [], label)
         bad = mk('bad.zip', good + [('Paseo.app/../evil', b'x', False)])
         shutil.copy(bad, f.zip); f.write_expect()

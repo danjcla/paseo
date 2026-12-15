@@ -17,9 +17,9 @@ READY_HELPER_SHA256 = 'a1311799a10d4ee75a27ef8de87b1efdd4a729adf123e327bf351c59a
 OFFLINE_HELPER = HERE / 'mac_offline.py'
 OFFLINE_HELPER_SHA256 = '527222630269876fd38eab1b277391216287d2c659332a159423fdb9184c2d49'
 
-RUNBOOK_SHA256 = '7cdc3ec9d53c04fe7ec503d3f30c2bba0e9355a0531c822715ddf9822244d18f'  # refresh after artifact pin changes
+RUNBOOK_SHA256 = 'f3759bef264a22aca9f03429a26d82778f6a52827cc40482f0b1dcb6a4b66f98'  # refresh after artifact pin changes
 ZIP_REAL = pathlib.Path(
-    '/Users/djbclark/.local/state/paseo-staging/20261211-fork13-0.21.1/Paseo-main-arm64-signed.zip'
+    '/Users/djbclark/.local/state/paseo-staging/20261215-fork13-0.21.1/paseo-fork-v0.21.1-r5-macos-arm64.zip'
 )
 ROLLBACK_COPY_REL = pathlib.Path('.local/state/paseo-rollback/20261205-vendor-0.19.1/Paseo.app')
 BIGMAC_ROLLBACK_COPY_REL = pathlib.Path('.local/state/paseo-rollback/20261206-vendor-0.19.2/Paseo.app')
@@ -29,10 +29,10 @@ APP_ASIDE_NAME = 'Paseo-vendor-before.app'
 STAGE_ZIP_NAME = 'stage-v0211-fork13.zip'
 EXPECT_REAL = {
     'runbook_sha': RUNBOOK_SHA256,
-    'zip_sha': None,
-    'zip_size': None,
-    'new_asar_sha': None,
-    'new_cdhash': None,
+    'zip_sha': 'c0b7713bdc25b6765322e9e2fcd287ef8f1f9773636d1d7dcab9e534b5f0dc53',
+    'zip_size': 206603047,
+    'new_asar_sha': 'eca2b5693ef5f746186c230bfb2cdd394b2737080418d2fe19aeb638a1ea9d45',
+    'new_cdhash': 'bc0e3209205ea58384755f71f1f8de4a5fa079a8',
     'new_team': 'XWZC8G497C',
     'new_signer_cn': 'Apple Development: djbclark@gmail.com (R7NDWQV585)',
     'new_cert_sha256': '7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150',
@@ -44,10 +44,10 @@ EXPECT_REAL = {
     'host_server_id_sha256': '20e3cfc05938387b6dfde39dd45409a8edfd463aeb530c54650fa806af9e7477',
     'old_update_feed': True,
     'pending_name': PENDING_NAME,
-    'pending_extra_sha256': {'current.blockmap': 'a530fc1d8bee5a9d2a9fafae5551ce38ac651ba9f8a08fb5cd9d3ad22e74e1fd'},
-    'pending_sha': '63b7f7cbf4ac86fd1a0073617b0a13320b23eb7b08f2c79062e85fb9ced49dda',
-    'pending_info_sha': 'a0114ca01a76ce369c7190858b871900f44051649f014cb1a5bd711299e2f8f2',
-    'pending_names': [PENDING_NAME, 'current.blockmap', 'update-info.json'],
+    'pending_extra_sha256': {},
+    'pending_sha': None,
+    'pending_info_sha': None,
+    'pending_names': [],
     'shipit_state_sha': '2bae296b3f81743826cfd94a0431314f1ceda576d1b9e49d96d91fa0ae5208b5',
     'old_version': '0.19.2',
     'new_version': '0.21.1',
@@ -122,14 +122,14 @@ DIALOG_LINES = {
              'closes; nothing runs again until the new app starts in step 8.'),
     'snapshot': ('Copies stopped ~/.paseo, Electron userdata, and pinned vendor Paseo.app into $RUN/snapshot '
                  'with per-file SHA-256 manifests.'),
-    'stage': ('Copies and unzips fork 11 (0.19.3) ZIP into $RUN/stage and verifies app.asar SHA, codesign, pinned '
+    'stage': ('Copies and unzips fork 13 (0.21.1) ZIP into $RUN/stage and verifies app.asar SHA, codesign, pinned '
               'CDHash, regular disable-app-updates marker, and no app-update.yml.'),
-    'swap': ('Atomically moves pinned vendor Paseo.app aside into $RUN/old and moves staged fork 11 (0.19.3) into '
+    'swap': ('Atomically moves pinned vendor Paseo.app aside into $RUN/old and moves staged fork 13 (0.21.1) into '
              '/Applications/Paseo.app.'),
-    'launch': 'Records launch-baseline.json and opens /Applications/Paseo.app (fork 11, 0.19.3) once with a clean environment.',
+    'launch': 'Records launch-baseline.json and opens /Applications/Paseo.app (fork 13, 0.21.1) once with a clean environment.',
     'launch-old': 'Opens the restored pinned vendor bundle once while the Mac is offline. Keep it offline until the guarded quit passes.',
     'launch-record-baseline': ('Records launch-baseline.json in $RUN ahead of a manual one-time launch of '
-                               '/Applications/Paseo.app (fork 11, 0.19.3).'),
+                               '/Applications/Paseo.app (fork 13, 0.21.1).'),
     'rollback': ('Moves live profile/app trees into $RUN/failed and restores the stopped pinned vendor snapshot '
                  'and profile back into place.'),
 }
@@ -924,11 +924,11 @@ def common_checks(ctx, installed):
     zip_ok = (ctx.zip.is_file()
               and (ctx.expect.get('zip_size') is None or ctx.zip.stat().st_size == ctx.expect['zip_size'])
               and sha_file(ctx.zip) == ctx.expect['zip_sha'])
-    ok &= ctx.check('v0.19.3 fork 11 ZIP re-hashes to the bound SHA and size', zip_ok,
+    ok &= ctx.check('v0.21.1 fork 13 ZIP re-hashes to the bound SHA and size', zip_ok,
                     size=ctx.zip.stat().st_size if ctx.zip.is_file() else None)
     if installed:
         label = 'pinned vendor (version, app.asar SHA, CDHash, expected update feed)' if installed == 'old' else \
-                'fork 11 (0.19.3) (version, app.asar SHA, CDHash, no app-update.yml)'
+                'fork 13 (0.21.1) (version, app.asar SHA, CDHash, no app-update.yml)'
         iok, ifacts = bundle_identity_ok(ctx, ctx.app, installed)
         ok &= ctx.check(f'installed app is {label}', iok, **ifacts)
     rok, rfacts = bundle_identity_ok(ctx, ctx.rollback_copy, 'old')
@@ -1020,7 +1020,7 @@ def stopped_checks(ctx, port, run=None, rollback=False, for_launch=False):
     ok &= ctx.check(f'nothing listens on port {port}', not ls, listeners=ls)
     if for_launch and (pp or guis_any or pid_alive or ls):
         ctx.say('STOP', 'A Paseo daemon or process is still running. Launch refuses while any Paseo process is live '
-                        '(launching the fork 11 (0.19.3) GUI against a running desktop-managed daemon is refused; '
+                        '(launching the fork 13 (0.21.1) GUI against a running desktop-managed daemon is refused; '
                         'if only a transient Paseo Helper is exiting, retry in a few seconds). '
                         'Stop the daemon first (RUNBOOK step 4: CS stop --run-dir "$RUN" --apply).')
     return bool(ok)
@@ -1035,9 +1035,9 @@ BACK_SNAP = ('this run dir already holds a snapshot, and it is now stale (the re
              'may have written to the profile). Never swap or roll back against it. Quit it offline with '
              'CS quit-gate --run-dir "$RUN" --target old --phase before, Cmd-Q, and then the after gate. '
              'Follow RUNBOOK "Fresh run dir", case b, and redo from step 1.')
-GUI_BACK_NEW = ('A Paseo GUI from the swapped-in fork 11 (0.19.3) bundle is running before the launch step. Do NOT quit it '
+GUI_BACK_NEW = ('A Paseo GUI from the swapped-in fork 13 (0.21.1) bundle is running before the launch step. Do NOT quit it '
                 'online. Keep it running, change nothing, and call the lead.')
-GUI_BACK_NEW_ROLLBACK = ('A Paseo GUI from the fork 11 (0.19.3) bundle is still running. Do NOT roll back while it runs '
+GUI_BACK_NEW_ROLLBACK = ('A Paseo GUI from the fork 13 (0.21.1) bundle is still running. Do NOT roll back while it runs '
                          'and do NOT quit it online. Quit it offline first using RUNBOOK section IV '
                          '(CS quit-gate --run-dir "$RUN" --phase before, Cmd-Q, then --phase after), then redo '
                          'steps 11 and 12 (stop its daemon if running, then rollback).')
@@ -1245,6 +1245,24 @@ def save_manifest(path, man):
     os.chmod(str(path) + '.sha256', 0o600)
 
 
+def _allowed_macosx_metadata(name, mode):
+    """Allow ditto --sequesterRsrc AppleDouble entries strictly confined to Paseo.app."""
+    parts = name.rstrip('/').split('/')
+    if '' in parts or '.' in parts or '..' in parts:
+        return False
+    fmt = stat.S_IFMT(mode)
+    if name in ('__MACOSX/', '__MACOSX/Paseo.app/'):
+        return fmt in (0, stat.S_IFDIR)
+    if name == '__MACOSX/._Paseo.app':
+        return fmt in (0, stat.S_IFREG)
+    if not name.startswith('__MACOSX/Paseo.app/'):
+        return False
+    if name.endswith('/'):
+        return fmt in (0, stat.S_IFDIR)
+    leaf = parts[-1]
+    return leaf.startswith('._') and leaf[2:] not in ('', '.', '..') and fmt in (0, stat.S_IFREG)
+
+
 def zip_entry_problems(path):
     """Require an archive tree confined to the app, including during extraction."""
     bad = []
@@ -1253,21 +1271,24 @@ def zip_entry_problems(path):
     with zipfile.ZipFile(path) as z:
         for i in z.infolist():
             n = i.filename
-            if (n.startswith('/') or '\\' in n or '..' in n.split('/')
-                    or not (n == 'Paseo.app/' or n.startswith('Paseo.app/'))):
+            mode = i.external_attr >> 16
+            in_app = n == 'Paseo.app/' or n.startswith('Paseo.app/')
+            in_meta = n.startswith('__MACOSX/') and _allowed_macosx_metadata(n, mode)
+            if n.startswith('/') or '\\' in n or '..' in n.split('/') or not (in_app or in_meta):
                 bad.append(['name', n[:100]])
                 continue
             key = unicodedata.normalize('NFD', n.rstrip('/')).casefold()
             if key in names:
                 bad.append(['duplicate', n[:100]])
             names.add(key)
-            if stat.S_ISLNK(i.external_attr >> 16):
+            if stat.S_ISLNK(mode):
                 t = z.read(i).decode('utf-8', 'replace')
                 links.add(key)
                 if not t or t.startswith('/') or '\\' in t or '..' in t.split('/'):
                     bad.append(['symlink', n[:100]])
     for name in sorted(names):
-        if any(str(parent) in links for parent in pathlib.PurePosixPath(name).parents):
+        check_name = name[len('__macosx/'):] if name.startswith('__macosx/') else name
+        if any(str(parent) in links for parent in pathlib.PurePosixPath(check_name).parents):
             bad.append(['symlink parent', name[:100]])
     return bad
 
@@ -1387,7 +1408,7 @@ def cmd_stop_check(ctx, a):
     if pp or ls:
         ctx.say('NOTE', 'IMPACT (definite): step 4 (`CS stop --run-dir "$RUN" --apply`) stops this daemon without '
                         '--keep-terminals. Every running agent inside Paseo, including the lead, stops mid-turn, and '
-                        'every Paseo terminal closes. Nothing runs again until the fork 11 (0.19.3) app starts its own '
+                        'every Paseo terminal closes. Nothing runs again until the fork 13 (0.21.1) app starts its own '
                         'daemon in step 8. Proceed only after the quiet gate (all leads idle).')
     print('\nNext (step 4, after the quiet gate; requires a fresh Allow dialog):')
     print('  1. check:  CS stop --run-dir "$RUN"')
@@ -1758,7 +1779,7 @@ def cmd_stage(ctx, a):
                    version=info.get('CFBundleShortVersionString'), minOS=min_os)
     asar = app / 'Contents/Resources/app.asar'
     asar_sha = sha_file(asar) if asar.is_file() else None
-    ok &= ctx.check('staged app.asar matches the recorded fork 11 (0.19.3) SHA',
+    ok &= ctx.check('staged app.asar matches the recorded fork 13 (0.21.1) SHA',
                     asar_sha == ctx.expect['new_asar_sha'], asarSha256=asar_sha)
     ok &= ctx.check('codesign --verify --deep --strict on the staged bundle', ctx.codesign_ok(app))
     if ctx.expect.get('new_team'):
@@ -1781,7 +1802,7 @@ def cmd_stage(ctx, a):
                     has_update_disable_marker(app))
     cd = ctx.cdhash(app)
     ctx.say('NOTE', f'CDHash of the staged main executable (codesign -dvvv): {cd}')
-    ok &= ctx.check('CDHash equals the pinned fork 11 (0.19.3) CDHash',
+    ok &= ctx.check('CDHash equals the pinned fork 13 (0.21.1) CDHash',
                     bool(cd) and cd.lower() == ctx.expect['new_cdhash'].lower(),
                     cdhash=cd, expected=ctx.expect['new_cdhash'])
     if a.expect_cdhash:
@@ -1879,7 +1900,7 @@ def cmd_swap(ctx, a):
                    f'RUNBOOK "Abort before the swap" (L-B).')
     ok = ctx.check('installed bundle now equals the staged manifest', not diff_manifests(stage_man, manifest(ctx.app)))
     new_ok, new_facts = bundle_identity_ok(ctx, ctx.app, 'new')
-    ok &= ctx.check('installed bundle verifies as fork 11 (0.19.3) (app.asar SHA, CDHash, no app-update.yml)',
+    ok &= ctx.check('installed bundle verifies as fork 13 (0.21.1) (app.asar SHA, CDHash, no app-update.yml)',
                     new_ok, **new_facts)
     ok &= ctx.check('aside pinned vendor bundle equals the snapshot copy', not diff_manifests(snap_app, manifest(old_dst)))
     write_done(run, 'swap', {'old': str(old_dst)})
@@ -1926,7 +1947,7 @@ def cmd_launch(ctx, a):
         raise Stop(f'{e} (if only a transient Paseo Helper was exiting, retry in a few seconds)')
     # L3: re-verify installed bundle identity, staged manifest, and profile drift after the approval dialog waited
     re_id_ok, re_id_facts = bundle_identity_ok(ctx, ctx.app, 'new')
-    if not ctx.check('post-approval: installed bundle still verifies as fork 11 (0.19.3)', re_id_ok, **re_id_facts):
+    if not ctx.check('post-approval: installed bundle still verifies as fork 13 (0.21.1)', re_id_ok, **re_id_facts):
         raise Stop('installed bundle identity changed while waiting for approval; nothing was launched')
     if not ctx.codesign_ok(ctx.app) or not has_update_disable_marker(ctx.app):
         raise Stop('installed signature or updater marker failed after approval; nothing was launched')
@@ -2184,7 +2205,7 @@ def cmd_smoke(ctx, a):
             return 1
         if a.target == 'new':
             print('ROLLBACK TRIGGER: ' + '; '.join(fails))
-            print('  Do not start anything. Quit fork 11 (0.19.3) offline (RUNBOOK section IV, quit-gate), then roll back (section V).')
+            print('  Do not start anything. Quit fork 13 (0.21.1) offline (RUNBOOK section IV, quit-gate), then roll back (section V).')
         else:                                                   # L-3
             print('VENDOR 0.19.1 FAILED AFTER THE ROLLBACK: ' + '; '.join(fails))
             print('  Keep it running, do not quit it online, start nothing, and call the lead.')
@@ -2203,14 +2224,14 @@ def _quit_gate_files(target):
 
 
 def quit_gate_attempt(ctx, a, *, arm=True, guided=False):
-    """H4 / M3: any offline quit of fork 11 (0.19.3) (--target new) or pinned vendor (--target old).
+    """H4 / M3: any offline quit of fork 13 (0.21.1) (--target new) or pinned vendor (--target old).
     before: check before Cmd-Q and record main.log position; after: check after the GUI is gone."""
     run = a.run
     target = a.target
     bf_name, af_name = _quit_gate_files(target)
     wf_win = 'new' if target == 'new' else 'vendor'
     target_flag = '' if target == 'new' else ' --target old'
-    label = 'fork 11 (0.19.3)' if target == 'new' else 'pinned vendor'
+    label = 'fork 13 (0.21.1)' if target == 'new' else 'pinned vendor'
     # M3.4: require operator terminal (TTY, clean env, no Paseo ancestry) before writing quit-gate records
     refuse_operator_terminal(ctx, 'quit-gate')
     if not run.is_dir():
@@ -2223,7 +2244,7 @@ def quit_gate_attempt(ctx, a, *, arm=True, guided=False):
     if target == 'new':
         for f in ('launch-baseline.json', 'manifest-stage.json'):
             if not (run / f).exists():
-                raise Stop(f'no {f} in the run dir: quit-gate --target new needs the fork 11 (0.19.3) launch baseline and staged manifest')
+                raise Stop(f'no {f} in the run dir: quit-gate --target new needs the fork 13 (0.21.1) launch baseline and staged manifest')
         base = json.loads((run / 'launch-baseline.json').read_text())
         man = json.loads((run / 'manifest-stage.json').read_text())
     else:
@@ -2275,7 +2296,7 @@ def quit_gate_attempt(ctx, a, *, arm=True, guided=False):
         ok &= ctx.check('installed bundle still equals manifest-stage.json', (ctx.app / 'Contents').is_dir()
                         and not diff_manifests(man, manifest(ctx.app)))
         id_ok, id_facts = bundle_identity_ok(ctx, ctx.app, 'new')
-        ok &= ctx.check('installed bundle still verifies as fork 11 (0.19.3) (no app-update.yml)', id_ok, **id_facts)
+        ok &= ctx.check('installed bundle still verifies as fork 13 (0.21.1) (no app-update.yml)', id_ok, **id_facts)
     else:
         # M3.1: check pending dir for pinned vendor too (before rollback: expect SHA + names; after rollback: baseline)
         if base is not None:
@@ -2366,10 +2387,10 @@ def cmd_quit_gate(ctx, a):
 
 
 def quit_gate_logged(ctx, run):
-    """H4: a rollback after a fork 11 (0.19.3) launch needs a logged OK `quit-gate --phase after` newer than that launch."""
+    """H4: a rollback after a fork 13 (0.21.1) launch needs a logged OK `quit-gate --phase after` newer than that launch."""
     lm, lb = done_marker(run, 'launch'), run / 'launch-baseline.json'
     if not lm.exists() and not lb.exists():
-        ctx.say('NOTE', 'no fork 11 (0.19.3) launch recorded in this run dir: no quit-gate record is needed')
+        ctx.say('NOTE', 'no fork 13 (0.21.1) launch recorded in this run dir: no quit-gate record is needed')
         return True
     t_launch = max(datetime.datetime.fromisoformat(json.loads(f.read_text())['utc']) for f in (lm, lb) if f.exists())
     qf, qb = run / 'quit-gate-after.json', run / 'quit-gate-before.json'
@@ -2377,11 +2398,11 @@ def quit_gate_logged(ctx, run):
     ok = rec.get('ok') is True and datetime.datetime.fromisoformat(rec['utc']) > t_launch
     if ok and qb.exists():          # L-8: the after record belongs to the newest quit attempt
         ok = datetime.datetime.fromisoformat(json.loads(qb.read_text())['utc']) < datetime.datetime.fromisoformat(rec['utc'])
-    ok = ctx.check('`quit-gate --phase after` logged OK after the fork 11 (0.19.3) launch and after the newest `--phase before`',
+    ok = ctx.check('`quit-gate --phase after` logged OK after the fork 13 (0.21.1) launch and after the newest `--phase before`',
                    ok, record={k: rec[k] for k in ('utc', 'ok') if k in rec} or None)
     if ok:
         text, problem = read_since(ctx.mainlog, rec.get('mainlog'))
-        ok = ctx.check('main.log has not grown since that record (the fork 11 (0.19.3) GUI did not run again; else quit it '
+        ok = ctx.check('main.log has not grown since that record (the fork 13 (0.21.1) GUI did not run again; else quit it '
                        'offline through quit-gate again)', not problem and not text.strip(), problem=problem, newBytes=len(text.strip()))
     return ok
 
@@ -2481,7 +2502,7 @@ def cmd_window_facts(ctx, a):
     else:
         for f in ('launch-baseline.json', 'manifest-stage.json'):
             if not (run / f).exists():
-                raise Refused(f'no {f} in the run dir: window-facts --window new needs a fork 11 (0.19.3) launch')
+                raise Refused(f'no {f} in the run dir: window-facts --window new needs a fork 13 (0.21.1) launch')
         rec, src = quit_log_rec(run, 'new')
         if rec is None:
             doubt.append(f'no main.log record in {src}')
@@ -2495,7 +2516,7 @@ def cmd_window_facts(ctx, a):
         same = (ctx.app / 'Contents').is_dir() and not diff_manifests(man, manifest(ctx.app))
         ctx.say('FACT', f'installed bundle {"equals" if same else "DIFFERS FROM"} manifest-stage.json')
         if not same:
-            install.append('the installed bundle no longer equals the staged fork 11 (0.19.3)')
+            install.append('the installed bundle no longer equals the staged fork 13 (0.21.1)')
     ctx.say('FACT', f'GUI {exe}: ' + (f'RUNNING ({len(guis)})' if guis else 'gone'), guis=brief(guis, txt))
     n, problem = install_lines(ctx.mainlog, rec) if rec else (None, None)
     ctx.say('FACT', f'{INSTALL_MARK} lines in main.log since {src}: ' + (str(n) if n is not None else 'UNKNOWN'),
@@ -2534,7 +2555,7 @@ def cmd_window_facts(ctx, a):
         elif not pending_matches_expected(ctx, pf):
             doubt.append('the updater pending dir differs from the recorded state')
     elif pf != json.loads((run / 'launch-baseline.json').read_text()).get('pending'):
-        doubt.append('the updater pending dir differs from the fork 11 (0.19.3) launch baseline')
+        doubt.append('the updater pending dir differs from the fork 13 (0.21.1) launch baseline')
     raw = ctx.net_raw()
     outcome = offline_status(raw)
     offline = outcome == 'offline'
@@ -2571,7 +2592,7 @@ def cmd_window_facts(ctx, a):
             else:
                 print('Then continue with step 3.')
         else:
-            print('Then continue with section V only if you are rolling back; otherwise fork 11 (0.19.3) stays quit.')
+            print('Then continue with section V only if you are rolling back; otherwise fork 13 (0.21.1) stays quit.')
     return 0 if row == '1' else 1
 
 
