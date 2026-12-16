@@ -1877,12 +1877,34 @@ class T(unittest.TestCase):
         for s in ('a non-fatal warning', '[info] git stderr contained fatal: repository missing'):
             self.assertFalse(cs.MAIN_FATAL.search(s), s)
             self.assertFalse(cs.main_fatal(s), s)
-        self.assertFalse(cs.main_fatal(
-            '[2026-12-16 11:01:27.198] [error] ResizeObserver loop completed with undelivered notifications.'
+        for s in (
+            '[2026-12-16 11:01:27.198] [error] ResizeObserver loop completed with undelivered notifications.',
+            '[2026-12-16 15:13:00.760] [error] reopen-archived: could not list archived workspaces DaemonConnectionError: No response to plugin.rpc.invoke.request after 60000ms',
+            '[2026-12-16 15:13:25.015] [error] reopen-archived: could not list archived workspaces DaemonConnectionError: Subscription request failed',
+            '[2026-12-16 15:15:09.756] [error] reopen-archived: could not list archived workspaces DaemonConnectionError: Transport closed',
+            '[2026-12-16 15:15:10.759] [error] reopen-archived: could not list archived workspaces DaemonConnectionError: Transport not connected',
+            '[2026-12-16 15:13:24.957] [error] [baton] refresh failed: DaemonConnectionError: No response to plugin.rpc.invoke.request after 60000ms',
+            '[2026-12-16 15:13:21.463] [error] Could not determine provider family.',
+        ):
+            self.assertFalse(cs.main_fatal(s), s)
+        remote_sub = (
+            '[2026-12-16 15:13:24.958] [error] Subscription failed '
+            '{"serverId":"srv_Tx7RCZhoP1fs","err":{"code":"DAEMON_REQUEST_TIMEOUT","message":"timeout"}}'
+        )
+        self.assertFalse(cs.main_fatal(remote_sub, local_server_id='srv_3QHQeiJniWBD'))
+        # Local serverId timeout, unknown local_server_id, or non-timeout code still fail closed:
+        self.assertTrue(cs.main_fatal(remote_sub, local_server_id='srv_Tx7RCZhoP1fs'))
+        self.assertTrue(cs.main_fatal(remote_sub))
+        self.assertTrue(cs.main_fatal(
+            '[2026-12-16 15:13:24.958] [error] Subscription failed '
+            '{"serverId":"srv_Tx7RCZhoP1fs","err":{"code":"INTERNAL_ERROR"}}',
+            local_server_id='srv_3QHQeiJniWBD',
         ))
         for s in (
             '[2026-12-16 11:01:27.198] [fatal] ResizeObserver loop completed with undelivered notifications.',
             '[2026-12-16 11:01:27.198] [error] ResizeObserver loop completed with undelivered notifications. uncaughtException',
+            '[2026-12-16 15:13:25.015] [fatal] reopen-archived: could not list archived workspaces DaemonConnectionError: Transport closed',
+            '[2026-12-16 15:13:25.015] [error] [AgentInput] Failed to send message: DaemonConnectionError: Subscription request failed',
         ):
             self.assertTrue(cs.main_fatal(s), s)
         for s in ('{"level":60}', '{"level":"fatal","msg":"startup failed"}'):

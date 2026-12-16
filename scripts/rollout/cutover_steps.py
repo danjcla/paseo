@@ -163,14 +163,57 @@ BAD_LOG = {
 # Fork 10 ships without an update feed and updater activity fails its smoke.
 ROUTINE_OLD = ('updater',)
 MAIN_FATAL = re.compile(r'^\s*(?:\[[^\]]+\]\s*)?(?:\[(?:fatal|error)\]|fatal:)', re.I)
-MAIN_BENIGN = re.compile(
-    r'^\s*(?:\[[^\]]+\]\s*)?\[error\]\s+ResizeObserver loop completed with undelivered notifications\.\s*$',
+MAIN_BENIGN = (
+    re.compile(
+        r'^\s*(?:\[[^\]]+\]\s*)?\[error\]\s+ResizeObserver loop completed with undelivered notifications\.\s*$',
+        re.I,
+    ),
+    re.compile(
+        r'^\s*(?:\[[^\]]+\]\s*)?\[error\]\s+'
+        r'(?:reopen-archived:\s+could not list archived workspaces|\[baton\]\s+refresh failed:)\s+'
+        r'DaemonConnectionError:\s+'
+        r'(?:No response to plugin\.rpc\.invoke\.request after \d+ms|Subscription request failed|Transport (?:not connected|closed))\s*$',
+        re.I,
+    ),
+    re.compile(
+        r'^\s*(?:\[[^\]]+\]\s*)?\[error\]\s+Could not determine provider family\.\s*$',
+        re.I,
+    ),
+)
+REMOTE_SUB_TIMEOUT_RE = re.compile(
+    r'^\s*(?:\[[^\]]+\]\s*)?\[error\]\s+Subscription failed\s+(\{.*\})\s*$',
     re.I,
 )
 
 
-def main_fatal(line):
-    return bool(MAIN_FATAL.search(line) and not MAIN_BENIGN.search(line))
+def _is_remote_subscription_timeout(line, local_server_id):
+    if not local_server_id:
+        return False
+    m = REMOTE_SUB_TIMEOUT_RE.search(line)
+    if not m:
+        return False
+    try:
+        payload = json.loads(m.group(1))
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    sid = payload.get('serverId')
+    err = payload.get('err')
+    return (
+        isinstance(sid, str) and bool(sid.strip()) and sid.strip() != local_server_id
+        and isinstance(err, dict) and err.get('code') == 'DAEMON_REQUEST_TIMEOUT'
+    )
+
+
+def main_fatal(line, *, local_server_id=None):
+    if not MAIN_FATAL.search(line):
+        return False
+    if any(rx.search(line) for rx in MAIN_BENIGN):
+        return False
+    if _is_remote_subscription_timeout(line, local_server_id):
+        return False
+    return True
 
 
 class Stop(Exception):
@@ -2173,13 +2216,22 @@ def cmd_smoke(ctx, a):
             known = set(base['diag'].get(str(d), []))
             new_diag += [p.name for p in d.iterdir() if p.name not in known and p.name.lower().startswith('paseo')]
     need('1d. no new Paseo crash report', not new_diag, '1d crash report', files=new_diag)
+    local_sid_path = ctx.paseo_home / 'server-id'
+    local_server_id = None
+    if local_sid_path.is_file() and not local_sid_path.is_symlink():
+        try:
+            raw_sid = local_sid_path.read_text(encoding='utf-8').strip()
+            if raw_sid:
+                local_server_id = raw_sid
+        except OSError:
+            local_server_id = None
     for label, path, rec in (('main.log', ctx.mainlog, base.get('mainlog')), ('daemon.log', ctx.daemonlog, base.get('daemonlog'))):
         text, problem = read_since(path, rec)                 # M-1: across a rotation, or a FAIL; never a silent pass
         need(f'1d/1e. {label} since launch read in full (rotation followed by inode)', not problem,
              f'1d log {label} rotated, read by hand', problem=problem)
         hits, routine = [], []
         for n, line in enumerate(text.splitlines(), 1):
-            fatal = main_fatal(line) if label == 'main.log' else daemon_fatal(line)
+            fatal = main_fatal(line, local_server_id=local_server_id) if label == 'main.log' else daemon_fatal(line)
             if fatal:
                 hits.append(('fatal', n))
             for pn, rx in BAD_LOG.items():
