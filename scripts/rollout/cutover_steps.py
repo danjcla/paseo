@@ -163,6 +163,14 @@ BAD_LOG = {
 # Fork 10 ships without an update feed and updater activity fails its smoke.
 ROUTINE_OLD = ('updater',)
 MAIN_FATAL = re.compile(r'^\s*(?:\[[^\]]+\]\s*)?(?:\[(?:fatal|error)\]|fatal:)', re.I)
+MAIN_BENIGN = re.compile(
+    r'^\s*(?:\[[^\]]+\]\s*)?\[error\]\s+ResizeObserver loop completed with undelivered notifications\.\s*$',
+    re.I,
+)
+
+
+def main_fatal(line):
+    return bool(MAIN_FATAL.search(line) and not MAIN_BENIGN.search(line))
 
 
 class Stop(Exception):
@@ -2171,7 +2179,7 @@ def cmd_smoke(ctx, a):
              f'1d log {label} rotated, read by hand', problem=problem)
         hits, routine = [], []
         for n, line in enumerate(text.splitlines(), 1):
-            fatal = MAIN_FATAL.search(line) if label == 'main.log' else daemon_fatal(line)
+            fatal = main_fatal(line) if label == 'main.log' else daemon_fatal(line)
             if fatal:
                 hits.append(('fatal', n))
             for pn, rx in BAD_LOG.items():

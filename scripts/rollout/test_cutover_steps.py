@@ -1873,8 +1873,18 @@ class T(unittest.TestCase):
     def test_fatal_pattern_skips_non_fatal(self):
         for s in ('FATAL: boom', '[2026-12-05] [error] startup failed'):
             self.assertTrue(cs.MAIN_FATAL.search(s), s)
+            self.assertTrue(cs.main_fatal(s), s)
         for s in ('a non-fatal warning', '[info] git stderr contained fatal: repository missing'):
             self.assertFalse(cs.MAIN_FATAL.search(s), s)
+            self.assertFalse(cs.main_fatal(s), s)
+        self.assertFalse(cs.main_fatal(
+            '[2026-12-16 11:01:27.198] [error] ResizeObserver loop completed with undelivered notifications.'
+        ))
+        for s in (
+            '[2026-12-16 11:01:27.198] [fatal] ResizeObserver loop completed with undelivered notifications.',
+            '[2026-12-16 11:01:27.198] [error] ResizeObserver loop completed with undelivered notifications. uncaughtException',
+        ):
+            self.assertTrue(cs.main_fatal(s), s)
         for s in ('{"level":60}', '{"level":"fatal","msg":"startup failed"}'):
             self.assertTrue(cs.daemon_fatal(s), s)
         self.assertFalse(cs.daemon_fatal('{"level":30,"msg":"git: fatal: not a git repository"}'))
