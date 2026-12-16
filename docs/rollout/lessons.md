@@ -41,3 +41,34 @@ Project-specific lessons from Paseo fork cutovers (Forks 5–13) across macOS (`
 
 - **What happened:** Putting the completed `mac` canary inside the global `[hold]` conditions made the canary unreachable, leaving downstream admission prose-only, and allowing `bigmac` to go offline in parallel with NixOS hosts created a dead-controller race for `question-card` approvals and revocation.
 - **Rule:** Keep global `[hold]` strictly pre-canary, enforce downstream admission with an executable fail-closed receipt verifier (`mac_canary_receipt.py produce|verify|revoke`) checked at entry and before every mutation, and never overlap NixOS promotions/upgrades/rollbacks with `bigmac`'s lead-stopping offline/stop window.
+
+## 9. Renderer Console `[error]` Noise in `main.log` vs `CS smoke` Ordering (macOS, Fork 13 Live)
+
+- **What happened:** Electron forwards renderer `console.error(...)` lines into `~/Library/Logs/Paseo/main.log`. On `mac`, Chromium's benign `ResizeObserver loop completed with undelivered notifications.` tripped `cutover_steps.py` `main_fatal()` (narrowed in `b8ef9e498`). On `bigmac`, a transient 60 s remote RPC timeout (`DAEMON_REQUEST_TIMEOUT` to `srv_Tx7RCZhoP1fs`) during Step 4 plugin updates caused `reopen-archived`'s unguarded 5 s `setInterval` (`index.client.tsx:66`) to emit 45 `[error]` lines, plus `better-paseo` (`Could not determine provider family.`) and `[baton]`, tripping `CS smoke` `1d/1e` even though `daemon.log` was clean and `main.log` had zero errors after reconnect.
+- **Rule:** Run `CS smoke` on the freshly launched fork daemon before running Step 4 plugin reloads (or scope `main_fatal()` to local daemon/app/migration/updater fatals rather than third-party plugin `console.error` / remote-host `DaemonConnectionError` lines). Fix or file upstream bugs on plugins that poll unconditionally with `console.error` on transient disconnects (`saratscheff/paseo-reopen-archived`).
+
+## 10. Scrub `HERDR_*` When Launching `Paseo.app` from a Herdr Upgrader Pane (macOS, Fork 13 Live)
+
+- **What happened:** Running the macOS upgrade inside a Herdr PTY pane outside Paseo's process tree avoided self-termination, but launching `/Applications/Paseo.app` from that shell passed `HERDR_TAB_ID` / `HERDR_PANE_ID` into the launched `Paseo.app` (and its child Paseo agents), causing `herdr-wrapper` to later refuse closing the temporary upgrader tab as "this pane's own tab."
+- **Rule:** Launch `Paseo.app` with `env -u HERDR_ENV -u HERDR_WORKSPACE_ID -u HERDR_TAB_ID -u HERDR_PANE_ID` so the desktop app never inherits an ephemeral upgrader pane's Herdr identity.
+
+## 11. macOS `ps eww` Env Hiding and NixOS `hermes gateway` Service Exclusion (Fleet, Fork 13 Live)
+
+- **What happened:** On `mac`, `ps eww -o command=` omitted `PASEO_AGENT_ID` for a resident Pi agent child of Paseo Daemon (`pid 23027`), causing `ade-tell-all-local` to misclassify it as a blocking standalone TUI. On `dann`, the PID-1 `hermes-agent.service` daemon (`/nix/store/.../python3.14 .../hermes gateway`) matched `PROVIDERS` as a blocking standalone `hermes` TUI.
+- **Rule:** Upstreamed both fixes in `frdminc/djbclark-ade#1499` (`dd1ca3e8`): fall back to macOS `sysctl(CTL_KERN, KERN_PROCARGS2, pid)` `envp` parsing (ignoring `argv`/`apple[]`, retaining only validated UUIDs) and classify PID-1 `hermes gateway` as `hermes-gateway`.
+
+## 12. `verify_plugins.py` Directory Pins with Tracked `CLAUDE.md` Symlinks and Missing Local Worktrees (Fleet, Fork 13 Live)
+
+- **What happened:** On `vps-hub`, local directory plugins (`paseo-runner`, `paseo-plugin-questions-please`) had both tracked `CLAUDE.md -> AGENTS.md` symlinks (rejected by `compute_directory_snapshot_sha256`) and pre-existing untracked files (`.github/workflows/gitleaks.yml`, rejected by `git_head` clean-tree checks), preventing `verify_plugins.py --owner-pins` from pinning them even when all 32 plugins were healthy and current. Separately, directory-installed `herald` broke on reload on `mac`, `vps-hub`, and `bigmac` whenever its backing local worktree had been deleted after prior merges.
+- **Rule:** Prefer Paseo-managed git/npm plugin installs (for example `frdminc/paseo-plugins-gpambrozio.git` with explicit `--ref` and `--path`) over ephemeral local worktree paths, back up `plugin-settings/<id>/` before `paseo plugin remove`, and update `verify_plugins.py` in the next kit revision so directory pins can handle repo-root doc symlinks without weakening tamper checks.
+
+## 13. NixOS Setuid `sudo`, `nix_timer_hold.sh`, and Remote Push Credentials (`dann` & `vps-hub`, Fork 13 Live)
+
+- **What happened:** On NixOS (`dann`), `/run/current-system/sw/bin/sudo` is not setuid (real setuid `sudo` lives at `/run/wrappers/bin/sudo`), a second `nix_timer_hold.sh quiesce` call returned rc 5 when the drop-in already existed, `dann`'s `gh` account (`technoeuphora`) lacked push access to `djbclark/site-dann`, and `controller-grant` on `bigmac` expected `mac-canary-pass.json` rather than `mac-canary-receipt.json`.
+- **Rule:** Always put `/run/wrappers/bin` ahead of `/run/current-system/sw/bin` in `PATH` on NixOS, guard `nix_timer_hold.sh quiesce` idempotently, never copy GitHub push credentials onto `dann` (push `deploy-dann` from `mac`/`bigmac` under `djbclark` with full controller grant/consume/complete records), and verify the exact canary receipt filename expected by `controller-grant` during preflight.
+
+## 14. macOS Python 3.9 `fromisoformat()` and `ditto` AppleDouble Entries (macOS, Fork 13 Live)
+
+- **What happened:** `/usr/bin/python3` (3.9) on macOS rejects trailing `Z` in `datetime.fromisoformat()`, breaking `operator-console.json` written with `Z` timestamps. `ditto -c -k --sequesterRsrc` also emits `__MACOSX/Paseo.app/.../._*` AppleDouble entries in release ZIPs, which `zip_entry_problems()` initially rejected until narrowed in `8d24981c4`.
+- **Rule:** Always write `+00:00` UTC offsets in rollout JSON receipts parsed by `/usr/bin/python3`, and keep live tests against the real `ditto`-produced release ZIP (`test_rev26_real_staged_zip_matches_every_pinned_hash`) in CI.
+
