@@ -1,11 +1,12 @@
 import type { AgentStreamEvent } from "../agent-sdk-types.js";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
-import type {
-  AgentActiveTurnBehavior,
-  AgentMessageDeliveryClass,
-  AgentMessageOriginTransport,
-  AgentSnapshotPayload,
+import {
+  normalizeSystemOrigin,
+  type AgentActiveTurnBehavior,
+  type AgentMessageDeliveryClass,
+  type AgentMessageOriginTransport,
+  type AgentSnapshotPayload,
 } from "@getpaseo/protocol/messages";
 import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
@@ -114,11 +115,15 @@ function resolveRemoteSystemOrigin(
   rawOrigin: unknown,
 ): string | undefined {
   if (callerAgentId || typeof rawOrigin !== "string") return undefined;
-  const trimmed = rawOrigin.trim();
-  if (!trimmed) {
-    throw new HostOperationRejectedError(new Error("origin must not be blank"));
+  const normalized = normalizeSystemOrigin(rawOrigin);
+  if (normalized === null) {
+    throw new HostOperationRejectedError(
+      new Error(
+        "origin must be a non-empty label of at most 128 characters without control characters",
+      ),
+    );
   }
-  return trimmed;
+  return normalized;
 }
 
 function buildRemoteSendMessageOptions(

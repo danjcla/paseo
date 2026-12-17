@@ -1,8 +1,9 @@
 import { type Command, Option } from "commander";
-import type {
-  AgentActiveTurnBehavior,
-  AgentMessageDeliveryClass,
-  AgentMessageOriginTransport,
+import {
+  normalizeSystemOrigin,
+  type AgentActiveTurnBehavior,
+  type AgentMessageDeliveryClass,
+  type AgentMessageOriginTransport,
 } from "@getpaseo/protocol/messages";
 import { collectMultiple } from "../../utils/command-options.js";
 import { connectToDaemon } from "../../utils/client.js";
@@ -88,35 +89,33 @@ function parseOriginOption(
   flagValue: string | undefined,
   envValue: string | undefined,
   hasSourceAgentId: boolean,
-): { sourceAgentId?: string; sourceOrigin?: string } {
+): { sourceOrigin?: string } {
   if (flagValue !== undefined) {
-    const trimmed = flagValue.trim();
-    if (!trimmed || trimmed.length > 128) {
+    const normalized = normalizeSystemOrigin(flagValue);
+    if (normalized === null) {
       const error: CommandError = {
         code: "INVALID_ORIGIN",
         message: `Invalid --origin value: ${flagValue}`,
-        details: "Expected a non-empty label of at most 128 characters",
+        details: "Expected a non-empty label of at most 128 characters without control characters",
       };
       throw error;
     }
-    return { sourceOrigin: trimmed };
+    return { sourceOrigin: normalized };
   }
   if (hasSourceAgentId) {
     return {};
   }
-  if (envValue !== undefined) {
-    const trimmed = envValue.trim();
-    if (trimmed.length > 128) {
+  if (envValue !== undefined && envValue !== "") {
+    const normalized = normalizeSystemOrigin(envValue);
+    if (normalized === null) {
       const error: CommandError = {
         code: "INVALID_ORIGIN",
         message: "Invalid PASEO_SEND_ORIGIN value",
-        details: "Expected a label of at most 128 characters",
+        details: "Expected a non-empty label of at most 128 characters without control characters",
       };
       throw error;
     }
-    if (trimmed) {
-      return { sourceOrigin: trimmed };
-    }
+    return { sourceOrigin: normalized };
   }
   return {};
 }

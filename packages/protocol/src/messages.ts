@@ -1809,6 +1809,24 @@ export const AgentMessageOriginTransportSchema = z.enum([
 ]);
 export type AgentMessageOriginTransport = z.infer<typeof AgentMessageOriginTransportSchema>;
 
+export const MAX_SYSTEM_ORIGIN_LENGTH = 128;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** Trim and validate a system-origin label (1..128 chars, no ASCII control characters). */
+export function normalizeSystemOrigin(raw: string): string | null {
+  if (hasAsciiControlChar(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_SYSTEM_ORIGIN_LENGTH) return null;
+  return trimmed;
+}
+
 export const SendAgentMessageRequestSchema = z.object({
   type: z.literal("send_agent_message_request"),
   requestId: z.string(),
@@ -1820,7 +1838,7 @@ export const SendAgentMessageRequestSchema = z.object({
   sourceAgentServerId: z.string().min(1).optional(),
   // COMPAT(systemMessageOrigin): added after v0.21.1, remove gate after 2027-06-17.
   /** Non-human system/automation origin label (e.g. "load-watch", "cron"). */
-  sourceOrigin: z.string().min(1).max(128).optional(),
+  sourceOrigin: z.string().min(1).max(MAX_SYSTEM_ORIGIN_LENGTH).optional(),
   sessionMode: z.string().optional(),
   // COMPAT(nonAgentMessageQueueArchiveGuard): added in v0.20.1, remove after 2027-06-01.
   /** Do not restore an archived agent while accepting a queued prompt. */

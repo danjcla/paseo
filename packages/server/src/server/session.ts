@@ -184,7 +184,7 @@ import type {
 } from "./agent/agent-manager.js";
 import { createAgentCommand } from "./agent/create-agent/create.js";
 import { verifyOperatorCreateAttestation } from "./operator-create-provenance.js";
-import type { OperatorCreateOrigin } from "@getpaseo/protocol/messages";
+import { normalizeSystemOrigin, type OperatorCreateOrigin } from "@getpaseo/protocol/messages";
 import {
   inheritAgentBackground,
   inheritWorkspaceBackground,
@@ -10529,9 +10529,13 @@ export class Session {
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
   ): string | undefined {
     if (msg.sourceAgentId || msg.sourceOrigin === undefined) return undefined;
-    const trimmed = msg.sourceOrigin.trim();
-    if (!trimmed) throw new Error("sourceOrigin must not be blank.");
-    return trimmed;
+    const normalized = normalizeSystemOrigin(msg.sourceOrigin);
+    if (normalized === null) {
+      throw new Error(
+        "sourceOrigin must be a non-empty label of at most 128 characters without control characters.",
+      );
+    }
+    return normalized;
   }
 
   private resolveSendMessageSource(
@@ -10603,10 +10607,7 @@ export class Session {
       const requested = msg.activeTurnBehavior;
       const sourceOrigin = this.resolveSendMessageSourceOrigin(msg);
       const hasNonHumanSource = Boolean(msg.sourceAgentId || sourceOrigin);
-      if (
-        msg.unarchive === false &&
-        (msg.sourceAgentId || (!sourceOrigin && requested !== "queue"))
-      ) {
+      if (msg.unarchive === false && (hasNonHumanSource || requested !== "queue")) {
         throw new Error("unarchive: false is only supported for queued human agent messages.");
       }
       const legacySteerIdentity =

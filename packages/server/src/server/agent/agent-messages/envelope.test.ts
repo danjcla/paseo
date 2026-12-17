@@ -458,4 +458,5 @@ test("system source round-trips through trailing markers, projects as a tool cal
     },
   ]);
   expect(projectedMessageIds(projected[0]!)).toEqual(["sys-123"]);
+  expect(isTimelineTurnTrigger(projected[0]!)).toBe(true);
 });

@@ -187,13 +187,12 @@ describe("runSendCommand --origin and PASEO_SEND_ORIGIN", () => {
     }
   });
 
-  it("rejects blank or over-long --origin", async () => {
+  it("rejects blank, over-long, or control-character --origin", async () => {
     const cmd = addSendOptions(new Command("send"));
-    await expect(
-      runSendCommand(agentId, "ping", { origin: "   ", wait: false }, cmd),
-    ).rejects.toMatchObject({ code: "INVALID_ORIGIN" });
-    await expect(
-      runSendCommand(agentId, "ping", { origin: "x".repeat(129), wait: false }, cmd),
-    ).rejects.toMatchObject({ code: "INVALID_ORIGIN" });
+    for (const bad of ["   ", "x".repeat(129), "load\nwatch", "\u001b[31malert", "\u0007"]) {
+      await expect(
+        runSendCommand(agentId, "ping", { origin: bad, wait: false }, cmd),
+      ).rejects.toMatchObject({ code: "INVALID_ORIGIN" });
+    }
   });
 });

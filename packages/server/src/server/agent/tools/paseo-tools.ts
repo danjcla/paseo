@@ -35,6 +35,7 @@ import {
   QueuedAgentMessagePayloadSchema,
   type AgentSnapshotPayload,
   type DaemonPermission,
+  normalizeSystemOrigin,
 } from "@getpaseo/protocol/messages";
 import { toQueuedAgentMessagePayload } from "../../session/agent-queue-source.js";
 import type { DaemonConfigStore } from "../../daemon-config-store.js";
@@ -2474,9 +2475,13 @@ function createToolCatalog(
     const rawOrigin =
       "origin" in input && typeof input.origin === "string" ? input.origin : undefined;
     if (rawOrigin === undefined) return undefined;
-    const trimmed = rawOrigin.trim();
-    if (!trimmed) throw new PaseoToolInputError("origin must not be blank");
-    return trimmed;
+    const normalized = normalizeSystemOrigin(rawOrigin);
+    if (normalized === null) {
+      throw new PaseoToolInputError(
+        "origin must be a non-empty label of at most 128 characters without control characters",
+      );
+    }
+    return normalized;
   }
 
   function resolvePromptSource(systemOrigin: string | undefined) {

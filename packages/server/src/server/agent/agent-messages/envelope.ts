@@ -1,4 +1,5 @@
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
+import { MAX_SYSTEM_ORIGIN_LENGTH, normalizeSystemOrigin } from "@getpaseo/protocol/messages";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type {
@@ -27,7 +28,7 @@ const agentNotificationSourceSchema = z.object({
 });
 const systemSourceSchema = z.object({
   kind: z.literal("system"),
-  label: z.string().min(1).max(128),
+  label: z.string().min(1).max(MAX_SYSTEM_ORIGIN_LENGTH),
 });
 /** Senders a delivery names. A schedule fire is marked by the schedule module alone. */
 export const agentPromptSourceSchema = z.discriminatedUnion("kind", [
@@ -152,6 +153,9 @@ function toMessage(attributes: Map<string, string>, text: string): AgentMessage 
     if (attributes.has("source-agent-id") || attributes.has("event")) return null;
     return { id, source: null, text };
   }
+  const rawLabel = attributes.get("source-label");
+  const normalizedLabel = rawLabel === undefined ? undefined : normalizeSystemOrigin(rawLabel);
+  if (rawLabel !== undefined && normalizedLabel === null) return null;
   const source = markedSourceSchema.safeParse({
     kind: attributes.get("kind"),
     agentId: attributes.get("source-agent-id"),
@@ -159,7 +163,7 @@ function toMessage(attributes: Map<string, string>, text: string): AgentMessage 
     event: attributes.get("event"),
     title: attributes.get("source-agent-title"),
     url: attributes.get("source-url"),
-    label: attributes.get("source-label"),
+    label: normalizedLabel ?? undefined,
   });
   return source.success ? { id, source: source.data, text } : null;
 }
