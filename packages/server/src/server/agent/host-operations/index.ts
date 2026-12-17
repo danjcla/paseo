@@ -1,13 +1,13 @@
 import type { AgentStreamEvent } from "../agent-sdk-types.js";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
-import {
-  normalizeSystemOrigin,
-  type AgentActiveTurnBehavior,
-  type AgentMessageDeliveryClass,
-  type AgentMessageOriginTransport,
-  type AgentSnapshotPayload,
+import type {
+  AgentActiveTurnBehavior,
+  AgentMessageDeliveryClass,
+  AgentMessageOriginTransport,
+  AgentSnapshotPayload,
 } from "@getpaseo/protocol/messages";
+import { normalizeSystemOrigin } from "@getpaseo/protocol/system-origin";
 import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { z } from "zod";

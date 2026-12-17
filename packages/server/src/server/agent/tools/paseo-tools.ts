@@ -35,8 +35,8 @@ import {
   QueuedAgentMessagePayloadSchema,
   type AgentSnapshotPayload,
   type DaemonPermission,
-  normalizeSystemOrigin,
 } from "@getpaseo/protocol/messages";
+import { normalizeSystemOrigin } from "@getpaseo/protocol/system-origin";
 import { toQueuedAgentMessagePayload } from "../../session/agent-queue-source.js";
 import type { DaemonConfigStore } from "../../daemon-config-store.js";
 import { normalizeDaemonToolGroups, type ResolvedDaemonToolsConfig } from "../../tools-config.js";

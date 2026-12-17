@@ -1,10 +1,10 @@
 import { type Command, Option } from "commander";
-import {
-  normalizeSystemOrigin,
-  type AgentActiveTurnBehavior,
-  type AgentMessageDeliveryClass,
-  type AgentMessageOriginTransport,
+import type {
+  AgentActiveTurnBehavior,
+  AgentMessageDeliveryClass,
+  AgentMessageOriginTransport,
 } from "@getpaseo/protocol/messages";
+import { normalizeSystemOrigin } from "@getpaseo/protocol/system-origin";
 import { collectMultiple } from "../../utils/command-options.js";
 import { connectToDaemon } from "../../utils/client.js";
 import type { AgentMessageReceipt } from "@getpaseo/client/internal/daemon-client";

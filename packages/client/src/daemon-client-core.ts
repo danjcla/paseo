@@ -51,7 +51,7 @@ import {
 } from "./sync/index.js";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import type { z } from "zod";
-import { normalizeSystemOrigin } from "@getpaseo/protocol/messages";
+import { normalizeSystemOrigin } from "@getpaseo/protocol/system-origin";
 import type { SessionEventSubscription, WSOutboundMessage } from "@getpaseo/protocol/messages";
 import type { WirePath } from "@getpaseo/protocol/validation/unknown-variants";
 import type { LocalSpeechModel } from "@getpaseo/protocol/speech/rpc-schemas";

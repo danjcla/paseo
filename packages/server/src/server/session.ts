@@ -184,7 +184,8 @@ import type {
 } from "./agent/agent-manager.js";
 import { createAgentCommand } from "./agent/create-agent/create.js";
 import { verifyOperatorCreateAttestation } from "./operator-create-provenance.js";
-import { normalizeSystemOrigin, type OperatorCreateOrigin } from "@getpaseo/protocol/messages";
+import type { OperatorCreateOrigin } from "@getpaseo/protocol/messages";
+import { normalizeSystemOrigin } from "@getpaseo/protocol/system-origin";
 import {
   inheritAgentBackground,
   inheritWorkspaceBackground,

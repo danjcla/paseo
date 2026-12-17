@@ -1,5 +1,5 @@
 import { renderPromptAttachmentAsText } from "../prompt-attachments.js";
-import { MAX_SYSTEM_ORIGIN_LENGTH, normalizeSystemOrigin } from "@getpaseo/protocol/messages";
+import { MAX_SYSTEM_ORIGIN_LENGTH, normalizeSystemOrigin } from "@getpaseo/protocol/system-origin";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type {
