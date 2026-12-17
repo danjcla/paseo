@@ -398,6 +398,84 @@ test("dispatch failures hold only human prompts while non-human peers still retr
   await delivery.close();
 });
 
+test("promote ahead of a cooling-down peer preserves the peer retry timer, hasReadyFollowUp respects head backoff, and uninvolved human prompts are not held", async () => {
+  const clock = createClock();
+  let running = true;
+  let failPeerOnce = true;
+  const listeners = new Set<(id: string) => void>();
+  const errors: unknown[] = [];
+  const sent: string[][] = [];
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: clock.schedule,
+    isRunning: () => running,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    dispatch: async (request) => {
+      if (failPeerOnce && request.messageIds.includes("peer-1")) {
+        failPeerOnce = false;
+        throw new Error("transient peer failure");
+      }
+      sent.push([...request.messageIds]);
+      return "turn_started";
+    },
+    onError: (error) => {
+      errors.push(error);
+    },
+  });
+
+  // 1. Human prompt waits while a peer steer fails -> uninvolved human prompt stays unheld!
+  const human = await delivery.enqueue({
+    recipientId: "lead",
+    text: "human waiting",
+    messageId: "human-1",
+    activeTurnBehavior: "queue",
+  });
+  const peer = await delivery.enqueue({
+    recipientId: "lead",
+    source: { kind: "agent-message", agentId: "worker" },
+    text: "peer steer",
+    messageId: "peer-1",
+    activeTurnBehavior: "steer",
+  });
+  await vi.waitFor(() => expect(errors).toHaveLength(1));
+  const afterPeerFail = await delivery.list("lead");
+  expect(afterPeerFail.items.find((i) => i.id === "human-1")?.held).toBe(false);
+  expect(afterPeerFail.items.find((i) => i.id === "peer-1")?.held).toBe(false);
+
+  // 2. Promote human-1 ahead of cooling-down peer-1 -> human-1 delivers and peer-1's retry timer is NOT stranded!
+  await delivery.promote("lead", "human-1", "steer");
+  await expect(human.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual([["human-1"]]);
+
+  // 3. While peer-1 is cooling down at the head, even with a newer peer-2 behind it, hasReadyFollowUp stays false.
+  running = false;
+  const peer2 = await delivery.enqueue({
+    recipientId: "lead",
+    source: { kind: "agent-message", agentId: "worker" },
+    text: "peer follow-up",
+    messageId: "peer-2",
+    sessionMode: "auto",
+  });
+  clock.advance(2000);
+  await Promise.resolve();
+  expect(delivery.hasReadyFollowUp("lead")).toBe(false);
+
+  // After remaining 3s of the 5s backoff, peer-1 retries and succeeds, then peer-2 drains.
+  clock.advance(3000);
+  await expect(peer.dispatched).resolves.toBe("turn_started");
+  // Wait for peer-1's post-dispatch store removal & rest() to arm peer-2's follow-up timer.
+  await vi.waitFor(async () =>
+    expect((await delivery.list("lead")).items.map((i) => i.id)).toEqual(["peer-2"]),
+  );
+  delivery.notifyTurnEnded("lead");
+  await expect(peer2.dispatched).resolves.toBe("turn_started");
+  expect(sent).toEqual([["human-1"], ["peer-1"], ["peer-2"]]);
+  await delivery.close();
+});
+
 test("canceling a completion wait leaves queued delivery intact", async () => {
   const clock = createClock();
   const delivery = createAgentMessageDelivery({
