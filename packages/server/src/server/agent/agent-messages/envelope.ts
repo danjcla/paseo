@@ -25,16 +25,22 @@ const agentNotificationSourceSchema = z.object({
   title: z.string().min(1).optional(),
   event: z.enum(["finished", "errored", "permission-required", "closed"]),
 });
+const systemSourceSchema = z.object({
+  kind: z.literal("system"),
+  label: z.string().min(1).max(128),
+});
 /** Senders a delivery names. A schedule fire is marked by the schedule module alone. */
 export const agentPromptSourceSchema = z.discriminatedUnion("kind", [
   changeRequestSourceSchema,
   agentMessageSourceSchema,
   agentNotificationSourceSchema,
+  systemSourceSchema,
 ]);
 const markedSourceSchema = z.discriminatedUnion("kind", [
   changeRequestSourceSchema,
   agentMessageSourceSchema,
   agentNotificationSourceSchema,
+  systemSourceSchema,
   z.object({ kind: z.literal("schedule") }),
 ]);
 export type AgentPromptSource = z.infer<typeof agentPromptSourceSchema>;
@@ -114,6 +120,7 @@ function markerAttributes(message: AgentMessage): Array<[string, string]> {
   }
   if (source?.kind === "agent-notification") attributes.push(["event", source.event]);
   if (source?.kind === "change-request-update") attributes.push(["source-url", source.url]);
+  if (source?.kind === "system") attributes.push(["source-label", source.label]);
   attributes.push(["length", String(message.text.length)]);
   return attributes;
 }
@@ -152,6 +159,7 @@ function toMessage(attributes: Map<string, string>, text: string): AgentMessage 
     event: attributes.get("event"),
     title: attributes.get("source-agent-title"),
     url: attributes.get("source-url"),
+    label: attributes.get("source-label"),
   });
   return source.success ? { id, source: source.data, text } : null;
 }
@@ -305,13 +313,14 @@ export function projectAgentMessages(item: AgentTimelineItem): AgentTimelineItem
 
 const AGENT_MESSAGE_CALL = "paseo-agent-message:";
 const CHANGE_REQUEST_CALL = "paseo-change-request:";
+const SYSTEM_MESSAGE_CALL = "paseo-system:";
 
 /** The delivery ids a timeline item stands for, as the projection below names them. */
 export function projectedMessageIds(item: AgentTimelineItem): string[] {
   if (item.type === "user_message")
     return [item.clientMessageId, item.messageId].filter((id) => id !== undefined);
   if (item.type !== "tool_call") return [];
-  return [AGENT_MESSAGE_CALL, CHANGE_REQUEST_CALL]
+  return [AGENT_MESSAGE_CALL, CHANGE_REQUEST_CALL, SYSTEM_MESSAGE_CALL]
     .filter((prefix) => item.callId.startsWith(prefix))
     .map((prefix) => item.callId.slice(prefix.length));
 }
@@ -332,11 +341,25 @@ function projectAgentMessage(
     case "schedule":
       return {
         type: "tool_call",
-        callId: `paseo-system:${message.id}`,
+        callId: `${SYSTEM_MESSAGE_CALL}${message.id}`,
         name: "heartbeat",
         status: "completed",
         error: null,
         detail: { type: "plain_text", text: message.text, icon: "sparkles" },
+      };
+    case "system":
+      return {
+        type: "tool_call",
+        callId: `${SYSTEM_MESSAGE_CALL}${message.id}`,
+        name: "system_message",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "plain_text",
+          label: source.label,
+          text: message.text,
+          icon: "sparkles",
+        },
       };
     case "change-request-update":
       return {

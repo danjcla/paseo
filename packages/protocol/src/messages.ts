@@ -1818,6 +1818,9 @@ export const SendAgentMessageRequestSchema = z.object({
   /** Opaque sender identity for agent-originated prompts. */
   sourceAgentId: z.string().min(1).optional(),
   sourceAgentServerId: z.string().min(1).optional(),
+  // COMPAT(systemMessageOrigin): added after v0.21.1, remove gate after 2027-06-17.
+  /** Non-human system/automation origin label (e.g. "load-watch", "cron"). */
+  sourceOrigin: z.string().min(1).max(128).optional(),
   sessionMode: z.string().optional(),
   // COMPAT(nonAgentMessageQueueArchiveGuard): added in v0.20.1, remove after 2027-06-01.
   /** Do not restore an archived agent while accepting a queued prompt. */
@@ -2484,6 +2487,10 @@ export const QueuedMessageSenderSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("change_request_update"),
     url: z.string(),
+  }),
+  z.object({
+    kind: z.literal("system"),
+    label: z.string(),
   }),
 ]);
 
@@ -4826,6 +4833,9 @@ export const ServerInfoStatusPayloadSchema = z
         agentMessageQueue: z.boolean().optional(),
         // COMPAT(queueReadinessApi): added after v0.20.1, remove gate after 2027-06-10.
         queueReadinessApi: z.boolean().optional(),
+        // COMPAT(systemMessageOrigin): added after v0.21.1, remove gate after 2027-06-17.
+        /** Accepts send_agent_message_request.sourceOrigin for non-human script/system sends. */
+        systemMessageOrigin: z.boolean().optional(),
         nonResurrectingPeerMessages: z.boolean().optional(),
         // COMPAT(agentTurnIdentity): accept peers that observed pre-release v0.2.6 through 2027-01-31.
         agentTurnIdentity: z.boolean().optional(),

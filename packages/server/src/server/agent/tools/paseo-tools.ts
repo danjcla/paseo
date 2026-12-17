@@ -1582,8 +1582,16 @@ function createToolCatalog(
   };
   const topLevelSendAgentPromptInputSchema = {
     ...commonSendAgentPromptInputSchema,
+    origin: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe(
+        'Optional non-human system/automation origin label (for example "load-watch" or "cron"). System-origin prompts default to activeTurnBehavior "queue", are never Stop-held, and drain passively on idle.',
+      ),
     activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional().describe(
-      'Default "interrupt": the running turn stops and a new turn starts with the prompt. "steer": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead. "queue": ordinary prompts wait for the running turn to end. Some provider commands can run alongside an active turn.',
+      'Default "interrupt" (or "queue" when origin is set): the running turn stops and a new turn starts with the prompt. "steer": the prompt joins the running turn; a provider that cannot steer interrupts the turn instead. "queue": ordinary prompts wait for the running turn to end. Some provider commands can run alongside an active turn.',
     ),
     notifyOnFinish: z
       .boolean()
@@ -2461,8 +2469,41 @@ function createToolCatalog(
     }
   }
 
+  function resolveSystemOrigin(input: Record<string, unknown>): string | undefined {
+    if (callerAgentId) return undefined;
+    const rawOrigin =
+      "origin" in input && typeof input.origin === "string" ? input.origin : undefined;
+    if (rawOrigin === undefined) return undefined;
+    const trimmed = rawOrigin.trim();
+    if (!trimmed) throw new PaseoToolInputError("origin must not be blank");
+    return trimmed;
+  }
+
+  function resolvePromptSource(systemOrigin: string | undefined) {
+    if (callerAgentId) {
+      return {
+        kind: "agent-message" as const,
+        agentId: callerAgentId,
+        title: resolveCallerAgent()?.config.title ?? undefined,
+      };
+    }
+    if (systemOrigin) {
+      return { kind: "system" as const, label: systemOrigin };
+    }
+    return undefined;
+  }
+
+  function resolveQueuedBehavior(
+    activeTurnBehavior: "queue" | "steer" | "interrupt" | undefined,
+    systemOrigin: string | undefined,
+  ) {
+    if (activeTurnBehavior) return activeTurnBehavior;
+    return systemOrigin ? ("queue" as const) : defaultPromptBehavior();
+  }
+
   function shouldQueuePrompt(input: {
     callerAgentId: string | undefined;
+    systemOrigin: string | undefined;
     activeTurnBehavior: string | undefined;
     deliveryClass: number | undefined;
     maxQueueWaitMs: number | null | undefined;
@@ -2470,6 +2511,7 @@ function createToolCatalog(
   }): boolean {
     return (
       Boolean(input.callerAgentId) ||
+      Boolean(input.systemOrigin) ||
       input.activeTurnBehavior === "queue" ||
       input.deliveryClass !== undefined ||
       input.maxQueueWaitMs !== undefined ||
@@ -2496,19 +2538,22 @@ function createToolCatalog(
         guidance: z.string().optional(),
       },
     },
-    async ({
-      agentId: requestedAgentId,
-      prompt,
-      sessionMode,
-      deliveryClass,
-      maxQueueWaitMs,
-      originTransport,
-      notifyOnFinish,
-      activeTurnBehavior,
-    }) => {
+    async (input) => {
+      const {
+        agentId: requestedAgentId,
+        prompt,
+        sessionMode,
+        deliveryClass,
+        maxQueueWaitMs,
+        originTransport,
+        notifyOnFinish,
+        activeTurnBehavior,
+      } = input;
       const agentId = await resolveToolAgentId(requestedAgentId);
+      const systemOrigin = resolveSystemOrigin(input);
       const useQueue = shouldQueuePrompt({
         callerAgentId,
+        systemOrigin,
         activeTurnBehavior,
         deliveryClass,
         maxQueueWaitMs,
@@ -2549,7 +2594,7 @@ function createToolCatalog(
           rejectNotification();
         });
         const guidance =
-          !callerAgentId && activeTurnBehavior === "queue"
+          !callerAgentId && !systemOrigin && activeTurnBehavior === "queue"
             ? TOP_LEVEL_QUEUED_PROMPT_GUIDANCE
             : receipt.guidance;
         return {
@@ -2571,18 +2616,12 @@ function createToolCatalog(
             recipientId: agentId,
             messageId,
             text: prompt,
-            source: callerAgentId
-              ? {
-                  kind: "agent-message",
-                  agentId: callerAgentId,
-                  title: resolveCallerAgent()?.config.title ?? undefined,
-                }
-              : undefined,
+            source: resolvePromptSource(systemOrigin),
             sessionMode,
             deliveryClass,
             maxQueueWaitMs,
             originTransport,
-            activeTurnBehavior: activeTurnBehavior ?? defaultPromptBehavior(),
+            activeTurnBehavior: resolveQueuedBehavior(activeTurnBehavior, systemOrigin),
             onDispatch: confirmDispatch,
             unarchive: false,
           })

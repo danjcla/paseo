@@ -737,6 +737,8 @@ export interface AgentMessageReceipt {
 export interface SendMessageOptions {
   sourceAgentId?: string;
   sourceAgentServerId?: string;
+  /** Non-human system/automation origin label (e.g. "load-watch", "cron"). */
+  sourceOrigin?: string;
   sessionMode?: string;
   unarchive?: false;
   messageId?: string;
@@ -5021,16 +5023,20 @@ export class DaemonClientCore {
     if (options.sourceAgentServerId && features?.agentMessageBatching !== true) {
       throw new Error("Update the Paseo host to send messages with a qualified agent address.");
     }
+    // COMPAT(systemMessageOrigin): added after v0.21.1, remove gate after 2027-06-17.
+    if (options.sourceOrigin && features?.systemMessageOrigin !== true) {
+      throw new Error("Update the Paseo host to send messages with a system origin (--origin).");
+    }
+    const hasOrigin = Boolean(options.sourceAgentId || options.sourceOrigin);
     const isQueued =
-      activeTurnBehavior === "queue" ||
-      (Boolean(options.sourceAgentId) && activeTurnBehavior === undefined);
+      activeTurnBehavior === "queue" || (hasOrigin && activeTurnBehavior === undefined);
     if (options.unarchive === false && !isQueued) {
       throw new Error("unarchive: false is only supported for queued agent messages.");
     }
     // COMPAT(nonAgentMessageQueueArchiveGuard): added in v0.20.1, remove after 2027-06-01.
     if (
       options.unarchive === false &&
-      !options.sourceAgentId &&
+      !hasOrigin &&
       features?.nonAgentMessageQueueArchiveGuard !== true
     ) {
       throw new Error("Update the Paseo host to keep archived recipients archived when queueing.");
@@ -5053,6 +5059,7 @@ export class DaemonClientCore {
       text,
       sourceAgentId: options.sourceAgentId,
       sourceAgentServerId: options.sourceAgentServerId,
+      ...(options.sourceOrigin ? { sourceOrigin: options.sourceOrigin } : {}),
       sessionMode: options.sessionMode,
       unarchive: options.unarchive,
       ...(messageId ? { messageId } : {}),
@@ -5152,7 +5159,7 @@ export class DaemonClientCore {
     options: SendMessageOptions,
   ): AgentActiveTurnBehavior | undefined {
     const requested = options.activeTurnBehavior;
-    if (!options.sourceAgentId) {
+    if (!options.sourceAgentId && !options.sourceOrigin) {
       // COMPAT(nonAgentMessageQueue): added in v0.18.2, remove after 2027-06-01 once daemon
       // floor >= v0.18.2. Older hosts reject activeTurnBehavior "queue" without sourceAgentId.
       if (
@@ -5163,6 +5170,9 @@ export class DaemonClientCore {
           "Update the Paseo host to queue a message behind a running turn without an agent sender.",
         );
       }
+      return requested;
+    }
+    if (options.sourceOrigin && !options.sourceAgentId) {
       return requested;
     }
     if (this.lastServerInfoMessage?.features?.agentActiveTurnBehaviors === true) return requested;

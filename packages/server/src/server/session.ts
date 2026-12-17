@@ -10525,6 +10525,53 @@ export class Session {
     return [...images, ...(msg.attachments ?? [])];
   }
 
+  private resolveSendMessageSourceOrigin(
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+  ): string | undefined {
+    if (msg.sourceAgentId || msg.sourceOrigin === undefined) return undefined;
+    const trimmed = msg.sourceOrigin.trim();
+    if (!trimmed) throw new Error("sourceOrigin must not be blank.");
+    return trimmed;
+  }
+
+  private resolveSendMessageSource(
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+    sourceOrigin: string | undefined,
+  ) {
+    if (msg.sourceAgentId) {
+      return {
+        kind: "agent-message" as const,
+        agentId: msg.sourceAgentId,
+        serverId: msg.sourceAgentServerId,
+        title: !msg.sourceAgentServerId
+          ? (this.agentManager.getAgent(msg.sourceAgentId)?.config.title ?? undefined)
+          : undefined,
+      };
+    }
+    if (sourceOrigin) {
+      return { kind: "system" as const, label: sourceOrigin };
+    }
+    return undefined;
+  }
+
+  private resolveQueuedSendBehavior(
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+    sourceOrigin: string | undefined,
+  ): AgentMessageBehavior {
+    if (msg.sourceAgentId) return this.agentSenderBehavior(msg.activeTurnBehavior);
+    if (sourceOrigin) return msg.activeTurnBehavior ?? "queue";
+    return "queue";
+  }
+
+  private resolveFingerprintBehavior(
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+    sourceOrigin: string | undefined,
+  ) {
+    if (msg.activeTurnBehavior) return msg.activeTurnBehavior;
+    if (msg.sourceAgentId) return undefined;
+    return sourceOrigin ? ("queue" as const) : ("interrupt" as const);
+  }
+
   private async handleSendAgentMessageRequest(
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
   ): Promise<void> {
@@ -10554,7 +10601,12 @@ export class Session {
         "agent.session.send_agent_message",
       );
       const requested = msg.activeTurnBehavior;
-      if (msg.unarchive === false && (msg.sourceAgentId || requested !== "queue")) {
+      const sourceOrigin = this.resolveSendMessageSourceOrigin(msg);
+      const hasNonHumanSource = Boolean(msg.sourceAgentId || sourceOrigin);
+      if (
+        msg.unarchive === false &&
+        (msg.sourceAgentId || (!sourceOrigin && requested !== "queue"))
+      ) {
         throw new Error("unarchive: false is only supported for queued human agent messages.");
       }
       const legacySteerIdentity =
@@ -10573,12 +10625,13 @@ export class Session {
           ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
           sourceAgentId: msg.sourceAgentId,
           sourceAgentServerId: msg.sourceAgentServerId,
+          ...(sourceOrigin ? { sourceOrigin } : {}),
           sessionMode: msg.sessionMode,
-          activeTurnBehavior: requested ?? (msg.sourceAgentId ? undefined : "interrupt"),
+          activeTurnBehavior: this.resolveFingerprintBehavior(msg, sourceOrigin),
           ...(msg.deliveryClass !== undefined ? { deliveryClass: msg.deliveryClass } : {}),
           ...(msg.maxQueueWaitMs !== undefined ? { maxQueueWaitMs: msg.maxQueueWaitMs } : {}),
           ...(msg.originTransport !== undefined ? { originTransport: msg.originTransport } : {}),
-          ...(!msg.sourceAgentId && msg.unarchive === false ? { unarchive: false } : {}),
+          ...(!hasNonHumanSource && msg.unarchive === false ? { unarchive: false } : {}),
         };
       };
       let request: ReturnType<typeof resolveRequest> | undefined;
@@ -10595,11 +10648,12 @@ export class Session {
         | { messageId: string; activeTurnBehavior: AgentMessageBehavior; guidance: string }
         | undefined;
       const enqueue = async () => {
-        const unarchive = !msg.sourceAgentId && msg.unarchive !== false;
+        const unarchive = !hasNonHumanSource && msg.unarchive !== false;
         const storedRecipient = unarchive ? null : await this.agentStorage.get(agentId);
         if (storedRecipient?.archivedAt && !unarchive) throw new ArchivedAgentMessageError(agentId);
         const resolvedRequest = await getRequest();
-        if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
+        if (!hasNonHumanSource) await this.prepareAgentMessage(agentId, msg.text);
+        const source = this.resolveSendMessageSource(msg, sourceOrigin);
         const receipt = await this.agentMessages.enqueue({
           recipientId: agentId,
           messageId: msg.messageId,
@@ -10607,19 +10661,8 @@ export class Session {
           legacyFingerprint: msg.messageId ? await getLegacyFingerprint() : undefined,
           text: msg.text,
           attachments: await this.queuedAttachments(msg),
-          ...(msg.sourceAgentId
-            ? {
-                source: {
-                  kind: "agent-message" as const,
-                  agentId: msg.sourceAgentId,
-                  serverId: msg.sourceAgentServerId,
-                  title: !msg.sourceAgentServerId
-                    ? (this.agentManager.getAgent(msg.sourceAgentId)?.config.title ?? undefined)
-                    : undefined,
-                },
-              }
-            : {}),
-          activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
+          ...(source ? { source } : {}),
+          activeTurnBehavior: this.resolveQueuedSendBehavior(msg, sourceOrigin),
           ...(msg.deliveryClass !== undefined ? { deliveryClass: msg.deliveryClass } : {}),
           ...(msg.maxQueueWaitMs !== undefined ? { maxQueueWaitMs: msg.maxQueueWaitMs } : {}),
           ...(msg.originTransport !== undefined ? { originTransport: msg.originTransport } : {}),
@@ -10636,7 +10679,7 @@ export class Session {
       const send = async (beforeDispatch: () => Promise<void>): Promise<"queued" | void> => {
         const resolvedRequest = await getRequest();
         const { prompt, uploadedImages } = resolvedRequest;
-        if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text);
+        if (!hasNonHumanSource) await this.prepareAgentMessage(agentId, msg.text);
         const result = await sendPromptToAgent({
           agentMessages: this.agentMessages,
           agentManager: this.agentManager,
@@ -10677,7 +10720,7 @@ export class Session {
         msg.deliveryClass !== undefined ||
         msg.maxQueueWaitMs !== undefined ||
         msg.originTransport !== undefined;
-      if (msg.sourceAgentId || requested === "queue" || hasSoftSteerPolicy) {
+      if (hasNonHumanSource || requested === "queue" || hasSoftSteerPolicy) {
         // The queue owns the message until it is delivered, so a retry is answered at once.
         if (msg.messageId)
           await this.messageReceipts.accept({
