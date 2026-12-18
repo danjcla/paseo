@@ -534,6 +534,11 @@ def _verify_fleet_plugins(
             f"ade-paseo-plugins verify reported drift={summary['drift']!r}, failed={summary['failed']!r}"
         )
 
+    if require_pinned_forks and "pin_capable" in receipt and receipt.get("pin_capable") is not True:
+        raise ValueError(
+            f"ade-paseo-plugins verify reported pin_capable={receipt.get('pin_capable')!r} with --require-pinned-forks"
+        )
+
     rows = receipt.get("plugins")
     if not isinstance(rows, list) or not rows:
         raise ValueError("ade-paseo-plugins receipt contains no plugins")
@@ -610,11 +615,14 @@ def _verify_fleet_plugins(
                 if require_pinned_forks:
                     ident_pinned = ident.get("pinned") is True
                     src_pinned = src_rec is not None and src_rec.get("pinned") is True
+                    row_pinned_ok = "pinned" not in row or row.get("pinned") is True
                     if not ident_pinned:
                         failures.append(f"owned fork plugin {pid!r} is not pinned in live installation identity")
                     if not src_pinned:
                         failures.append(f"owned fork plugin {pid!r} is missing pinned=true in plugins/sources.json")
-                    if ident_pinned and src_pinned:
+                    if not row_pinned_ok:
+                        failures.append(f"owned fork plugin {pid!r} has pinned={row.get('pinned')!r} in ade-paseo-plugins receipt")
+                    if ident_pinned and src_pinned and row_pinned_ok:
                         pinned_forks_verified.append(pid)
             elif ident.get("kind") == "directory" and src_rec is None and expected_source in (None, "directory"):
                 directory_owned_verified.append(pid)

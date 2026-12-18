@@ -544,7 +544,7 @@ Run after daemon readiness on every active host (mac, bigmac, vps-hub, dann):
    env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE"/bin/ade-paseo-plugins reconcile --manifest "$ADE"/config/paseo-plugins.toml --paseo-home "$DATA_ROOT" --host "$HOST_NAME" --dry-run --json
    env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE"/bin/ade-paseo-plugins reconcile --manifest "$ADE"/config/paseo-plugins.toml --paseo-home "$DATA_ROOT" --host "$HOST_NAME" --json
    ```
-   `ade-paseo-plugins reconcile` never restarts the daemon itself; if its receipt reports `restart_required: true`, reload/restart the daemon through the rollout kit's gated path before verifying.
+   `ade-paseo-plugins reconcile` never restarts the daemon itself; it writes per-mode receipts under `~/.local/state/djbclark-ade/paseo-plugins/` (`receipt-<host>.dry-run.json`, `receipt-<host>.reconcile.json`, and `receipt-<host>.verify.json`). Check `restart_required` in `receipt-<host>.reconcile.json` (not `verify`), and if `true`, reload/restart the daemon through the rollout kit's gated path before verifying.
 3. Dry-run, then run ADE's `30-paseo-plugins` updater for non-fork upstream plugins (`operator-message` approval).
 4. **Do not rely on `ade-paseo-plugins` or `30-paseo-plugins` exit `0` alone as a rollout receipt.** Run the strict source-aware verifier pinned to the verified daemon CLI, `$OWNER_PINS`, and `$ADE/config/paseo-plugins.toml`:
    ```sh
