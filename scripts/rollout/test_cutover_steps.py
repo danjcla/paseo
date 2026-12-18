@@ -119,9 +119,11 @@ class Fake:
         (r / 'lsof.txt').write_text('')
         (r / 'lsof-open.txt').write_text('')
         (r / 'signer-cn-by-exe.json').write_text(json.dumps({
+            sha(self.old_exe): cs.EXPECT_REAL['old_signer_cn'],
             sha(self.new_exe): cs.EXPECT_REAL['new_signer_cn'],
         }))
         (r / 'cert-sha256-by-exe.json').write_text(json.dumps({
+            sha(self.old_exe): cs.EXPECT_REAL['old_cert_sha256'],
             sha(self.new_exe): cs.EXPECT_REAL['new_cert_sha256'],
         }))
         if vendor:
@@ -345,33 +347,36 @@ class T(unittest.TestCase):
         pins = cs.EXPECT_REAL
         self.assertEqual(cs.RUNBOOK_SHA256, cs.sha_file(cs.RUNBOOK))
         self.assertEqual(pins['runbook_sha'], cs.RUNBOOK_SHA256)
-        self.assertEqual(pins['old_cdhash'], 'fd02a09e90e94b65858877f824df8ccdd0244d2e')
-        self.assertEqual(pins['old_asar_sha'], 'e92b93b6f7d08dee56332bce605d46e56ed2c4dda0fbd1361e3851dec26e2b32')
-        self.assertEqual((pins['old_version'], pins['new_version']), ('0.19.2', '0.21.1'))
-        self.assertEqual(pins['old_team'], '99ZMJMKU9Y')
+        self.assertEqual(pins['old_cdhash'], 'bc0e3209205ea58384755f71f1f8de4a5fa079a8')
+        self.assertEqual(pins['old_asar_sha'], 'eca2b5693ef5f746186c230bfb2cdd394b2737080418d2fe19aeb638a1ea9d45')
+        self.assertEqual((pins['old_version'], pins['new_version']), ('0.21.1', '0.21.1'))
+        self.assertEqual(pins['old_team'], 'XWZC8G497C')
+        self.assertEqual(pins['old_signer_cn'], 'Apple Development: djbclark@gmail.com (R7NDWQV585)')
+        self.assertEqual(pins['old_cert_sha256'], '7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150')
         self.assertEqual(pins['new_team'], 'XWZC8G497C')
         self.assertEqual(pins['new_signer_cn'], 'Apple Development: djbclark@gmail.com (R7NDWQV585)')
         self.assertEqual(pins['new_cert_sha256'], '7cdc6e2f47d3b6c1299a44e24f3329ba68359e28958402bf0613d49d8edb2150')
-        self.assertEqual(pins['new_fork_build'], 'djbclark fork 13')
-        self.assertTrue(pins['old_update_feed'])
+        self.assertEqual(pins['old_fork_build'], 'djbclark fork 13')
+        self.assertEqual(pins['new_fork_build'], 'djbclark fork 14')
+        self.assertFalse(pins['old_update_feed'])
         self.assertEqual(pins['shipit_state_sha'], '2bae296b3f81743826cfd94a0431314f1ceda576d1b9e49d96d91fa0ae5208b5')
-        self.assertEqual(pins['zip_sha'], 'c0b7713bdc25b6765322e9e2fcd287ef8f1f9773636d1d7dcab9e534b5f0dc53')
-        self.assertEqual(pins['zip_size'], 206603047)
-        self.assertEqual(pins['new_asar_sha'], 'eca2b5693ef5f746186c230bfb2cdd394b2737080418d2fe19aeb638a1ea9d45')
-        self.assertEqual(pins['new_cdhash'], 'bc0e3209205ea58384755f71f1f8de4a5fa079a8')
+        self.assertEqual(pins['zip_sha'], '9c11343a09432946783ad5be76fa89f348fe9ff95d05b9af64cb8d22c8b9103b')
+        self.assertEqual(pins['zip_size'], 206674552)
+        self.assertEqual(pins['new_asar_sha'], '25ae79f79144b35395670452e0c957f805fc248811d35142fe914f1b38fb8abe')
+        self.assertEqual(pins['new_cdhash'], '26d5e290e044e038d463d5c09add8320f6f9d299')
         self.assertEqual(pins['pending_names'], [])
         self.assertIsNone(pins['pending_sha'])
         self.assertIsNone(pins['pending_info_sha'])
         self.assertEqual(pins['pending_extra_sha256'], {})
-        self.assertEqual(cs.ROLLBACK_COPY_REL, pathlib.Path('.local/state/paseo-rollback/20261205-vendor-0.19.1/Paseo.app'))
+        self.assertEqual(cs.ROLLBACK_COPY_REL, pathlib.Path('.local/state/paseo-rollback/20261218-fork13-0.21.1/Paseo.app'))
         new_pins = [pins[key] for key in ('zip_sha', 'zip_size', 'new_cdhash', 'new_asar_sha')]
         self.assertTrue(all(new_pins))
         self.assertNotIn(cs.sha_file(HERE / 'cutover_steps.py'), cs.RUNBOOK.read_text())
 
     def test_real_modes_bind_the_correct_vendor_and_rollback_copy(self):
         hosts = (
-            ('bigmac', '0.19.2', cs.BIGMAC_ROLLBACK_COPY_REL),
-            ('mac', '0.19.1', cs.ROLLBACK_COPY_REL),
+            ('bigmac', '0.21.1', cs.BIGMAC_ROLLBACK_COPY_REL),
+            ('mac', '0.21.1', cs.ROLLBACK_COPY_REL),
         )
         for host, vendor_version, rollback in hosts:
             with self.subTest(host=host):
@@ -388,7 +393,7 @@ class T(unittest.TestCase):
                 self.assertIsNone(ctx.expect['pending_sha'])
                 self.assertIsNone(ctx.expect['pending_info_sha'])
                 self.assertEqual(ctx.expect['pending_extra_sha256'], {})
-        self.assertNotEqual(cs.EXPECT_REAL['old_cdhash'], cs.EXPECT_MAC['old_cdhash'])
+        self.assertNotEqual(cs.EXPECT_REAL['host_server_id_sha256'], cs.EXPECT_MAC['host_server_id_sha256'])
         self.assertNotEqual(cs.EXPECT_REAL['shipit_state_sha'], cs.EXPECT_MAC['shipit_state_sha'])
 
     def test_runbook_stage_uses_the_pinned_artifact(self):
@@ -1643,7 +1648,7 @@ class T(unittest.TestCase):
         f = self.f; f.set_procs([]); self.record_stopped(); self.ok(self.apply('snapshot'))
         f.write_cdhashes(by_exe={sha(f.new_exe): 'cd' * 20})
         rc, out = self.apply('stage')
-        self.assertEqual(rc, 1, out); self.assertIn('FAIL CDHash equals the pinned fork 13 (0.21.1) CDHash', out)
+        self.assertEqual(rc, 1, out); self.assertIn('FAIL CDHash equals the pinned fork 14 (0.21.1) CDHash', out)
         self.assertFalse((self.run_dir / 'stage.done.json').exists())
         shutil.rmtree(self.run_dir / 'stage'); (self.run_dir / cs.STAGE_ZIP_NAME).unlink()
         f.write_cdhashes()

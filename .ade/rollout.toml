@@ -1,5 +1,5 @@
 # Paseo (frdminc/paseo) rollout hook file for skills/rollout (schema 1).
-# Target baseline: upstream v0.21.1 (peeled cfdc734f2bf8a4468138ed1ac9d90510ab872b80) fork 13 build.
+# Target baseline: upstream v0.21.1 (peeled cfdc734f2bf8a4468138ed1ac9d90510ab872b80) fork 14 build (fork-android-v0.21.1-r7).
 # Bundled reviewed rollout kit lives in `scripts/rollout/` of this repository:
 #   - macOS executor & helpers: `cs.sh` (clean-env wrapper for `cutover_steps.py`), `mac_wait_ready.py`,
 #     `mac_offline.py`, `mac-offline.sh`, `fork10_quiet_gate.py`, `drain_check.py`, `mac_identity.py`,
@@ -148,7 +148,7 @@ order = 10                                   # Stage 1 serial canary (srv_Tx7RCZ
 access = "physical Terminal / tmux session outside Paseo (with an independent device to report while offline)"
 data_root = "~/.paseo"
 install_paths = ["/Applications/Paseo.app", "~/Library/Application Support/Paseo", "~/Library/Caches/@getpaseodesktop-updater"]
-rollback_copy = "~/.local/state/paseo-rollback/20261205-vendor-0.19.1/Paseo.app"
+rollback_copy = "~/.local/state/paseo-rollback/20261218-fork13-0.21.1/Paseo.app"
 # Two-phase restart evidence (`$KIT/mac_wait_ready.py`, hash-pinned in `cutover_steps.py`): `--capture`
 # records the live supervisor PID, start time, observed_at, server_id, child worker, observed restarts, and
 # `daemon.log` inode/offset cursor BEFORE entering the offline window / stopping the old supervisor; after
@@ -168,7 +168,7 @@ order = 20                                   # Stage 2A exclusive operator Mac (
 access = "physical Terminal / tmux session outside the Paseo process tree (with an independent device to report while offline)"
 data_root = "~/.paseo"
 install_paths = ["/Applications/Paseo.app", "~/Library/Application Support/Paseo", "~/Library/Caches/@getpaseodesktop-updater"]
-rollback_copy = "~/.local/state/paseo-rollback/20261206-vendor-0.19.2/Paseo.app"
+rollback_copy = "~/.local/state/paseo-rollback/20261218-fork13-0.21.1/Paseo.app"
 # Two-phase restart evidence (`$KIT/mac_wait_ready.py`). Same contract as `mac`.
 readiness = { kind = "command", timeout_s = 300, poll_s = 5, warn_s = 120, fail_on_restart = true, capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture > "$RUN/readiness-before.json"', run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-before.json" > "$RUN/readiness-after.json"', rollback_capture = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --capture --allow-stopped > "$RUN/readiness-rollback-before.json"', rollback_run = 'python3 -I -B "$KIT"/mac_wait_ready.py --paseo-home "$DATA_ROOT" --before "$RUN/readiness-rollback-before.json" > "$RUN/readiness-rollback-after.json"' }
 offline_window = true
