@@ -43,6 +43,7 @@ Set these variables per host before running any command in this runbook:
 - `$MAIN_LOG` — macOS Electron main/updater log file inspected by `inspect-updater-bundle`.
 - `$REASON` — concise failure reason passed to `revoke` / `controller-revoke`.
 - `$PASEO_CLI` — verified host `paseo` CLI binary bound to the running daemon (`/Applications/Paseo.app/Contents/Resources/bin/paseo` on macOS; `/run/current-system/sw/bin/paseo` on NixOS).
+- `$ADE` — path to the host's checked-out `djbclark-ade` repository (provides `bin/ade-paseo-plugins` and canonical `config/paseo-plugins.toml`).
 
 Export the allowlisted control environment variables (`PASEO_ROLLOUT_KIT_MANIFEST` is required on BOTH Macs for every mutating `--apply`, including `mac` canary and recovery/rollback) and define `CS` in the physical Mac console:
 
@@ -533,22 +534,42 @@ Separately runnable even when `$CONTROL_STATE` is `REVOKED`. Keep `/run/systemd/
    ```
 6. Repeat `linux-verify` against the previous version. On a failed rollback wait, hold the host (leaving the timer hold drop-in in place and ensuring the deploy branch is reconciled to `previous_deploy_sha` before any reboot), preserve all logs, and report to the lead before any further restart. Only after rollback `linux-verify` passes, restore `nixos-upgrade.timer` (`sudo /bin/sh "$KIT"/nix_timer_hold.sh restore`).
 
-## 7. Plugin Currency Gate (`paseo-plugin-updates` and `verify-plugin-inventory`)
+## 7. Fleet Plugin Convergence & Currency Gate (`paseo-plugin-updates` and `verify-plugin-inventory`)
 
-Run after daemon readiness on every active host (plugin updates do not imply a daemon restart):
+Run after daemon readiness on every active host (mac, bigmac, vps-hub, dann):
 
 1. Execute every plugin command as the host daemon/service user with `PASEO_HOME="$DATA_ROOT"` (resolved from the running supervisor on Linux) and inherited `PASEO_HOST` and `PASEO_AGENT_ID` unset.
-2. Dry-run, then run ADE's `30-paseo-plugins` updater for non-fork remote plugins (`operator-message` approval). Update fork-mapped plugins through their reviewed owner path; verify directory plugins against owner snapshots.
-3. **Do not rely on `30-paseo-plugins` exit `0` as a currency receipt** (it exits `0` when `paseo` is absent and treats disabled-plugin errors as warnings). Run the strict source-aware verifier pinned to the verified daemon CLI and `$OWNER_PINS`:
+2. Dry-run, then apply ADE's canonical fleet plugin reconciler (`operator-message` approval) to converge the active fleet superset (`$ADE/config/paseo-plugins.toml`), install missing plugins, enable ADE plugins, and migrate any drifted upstream/registry install of an owned fork onto our pinned `frdminc/*` remote (with `--pin` and no upstream `registry` field):
+   ```sh
+   env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE"/bin/ade-paseo-plugins reconcile --manifest "$ADE"/config/paseo-plugins.toml --paseo-home "$DATA_ROOT" --host "$HOST_NAME" --dry-run --json
+   env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE"/bin/ade-paseo-plugins reconcile --manifest "$ADE"/config/paseo-plugins.toml --paseo-home "$DATA_ROOT" --host "$HOST_NAME" --json
+   ```
+   `ade-paseo-plugins reconcile` never restarts the daemon itself; if its receipt reports `restart_required: true`, reload/restart the daemon through the rollout kit's gated path before verifying.
+3. Dry-run, then run ADE's `30-paseo-plugins` updater for non-fork upstream plugins (`operator-message` approval).
+4. **Do not rely on `ade-paseo-plugins` or `30-paseo-plugins` exit `0` alone as a rollout receipt.** Run the strict source-aware verifier pinned to the verified daemon CLI, `$OWNER_PINS`, and `$ADE/config/paseo-plugins.toml`:
    ```sh
    python3 -I -B "$KIT"/verify_plugins.py \
      --paseo-cli "$PASEO_CLI" \
      --paseo-home "$DATA_ROOT" \
      --host "$HOST_NAME" \
      --owner-pins "$OWNER_PINS" \
+     --ade-paseo-plugins "$ADE"/bin/ade-paseo-plugins \
+     --fleet-manifest "$ADE"/config/paseo-plugins.toml \
+     --require-pinned-forks \
      --out "$RUN/plugin-inventory-after.json"
    ```
-   `verify_plugins.py` scrubs `PASEO_HOST`/`PASEO_AGENT_ID`, binds `PASEO_HOME`, verifies the live daemon's observed `serverId` and supervisor PID (`daemon status --json` cross-checked against `paseo.pid`), verifies every directory plugin against `$OWNER_PINS` (`manifest_version` + clean `git_head` or deterministic `snapshot_sha256`), reads authoritative manifest/npm semantic versions (never treating a Git commit SHA in `revision` as semver), compares versions using strict SemVer 2.0.0 precedence (`1.3.1-rc.1 < 1.3.1`), and fails closed (exit `1`, hold) on any error across enabled **or** disabled plugins, stale/unverifiable plugins, or unmet host requirements (on `mac`, authoritative `vitals >= 1.3.1` with `outcome == "current"` is enforced automatically).
+   `verify_plugins.py` scrubs `PASEO_HOST`/`PASEO_AGENT_ID`, binds `PASEO_HOME`, verifies the live daemon's observed `serverId` and supervisor PID (`daemon status --json` cross-checked against `paseo.pid`), runs `ade-paseo-plugins verify` (`ade.paseo-plugins.receipt/v1`) and cross-checks its SHA-256 and `in_scope` rows against live `plugin ls` + `plugins/sources.json`, enforces that every managed owned fork has `pinned: true` and NO upstream `registry` binding, verifies every directory plugin against `$OWNER_PINS` (`manifest_version` + clean `git_head` or deterministic `snapshot_sha256`), reads authoritative manifest/npm semantic versions, and fails closed (exit `1`, hold) on any error, drift, unpinned fork, or unmet host requirement (on `mac`, authoritative `vitals >= 1.3.1` with `outcome == "current"` is enforced automatically).
+
+5. Run the fail-closed zero-up-arrow auto-drain and soft-steer acceptance gate (`verify-uparrow-smoke`, `ade.uparrow-smoke.receipt/v1`) on each upgraded host (add `--peer-host <WSS_URL>` when a paired peer host is online to also verify cross-host case `f`):
+   ```sh
+   python3 -I -B "$KIT"/verify_uparrow_smoke.py \
+     --ade-uparrow-smoke "$ADE"/bin/ade-uparrow-smoke \
+     --host "$HOST_NAME" \
+     --paseo-home "$DATA_ROOT" \
+     --paseo-cli "$PASEO_CLI" \
+     --out "$RUN/uparrow-smoke-after.json"
+   ```
+   Fails closed unless exit is `0`, `ok == true`, every required case (`a`–`e`, plus `f` with `--peer-host`) is delivered with zero GUI up-arrow action, `queue_age.held_idle == 0`, `queue_age.stuck_idle == 0`, and the throwaway scratch agent is archived.
 
 ## 8. Canary Receipt Production, Completion, and Handoff
 
