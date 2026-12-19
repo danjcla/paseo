@@ -2132,9 +2132,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
     async promote(recipientId, messageId, urgency) {
       if (closed) throw new Error("Agent message delivery is closed");
-      const deadlineMs = currentTimeMs() + PROMOTE_ADMISSION_WAIT_MS;
       const before = inboxes.get(recipientId);
       const stopped = before ? watchForStop(before) : () => false;
+      const deadlineMs = currentTimeMs() + PROMOTE_ADMISSION_WAIT_MS;
       const unavailable = (): PromoteDeliveryResult => ({
         status: inboxes.get(recipientId)?.messages.some((message) => message.id === messageId)
           ? "already_dispatching"
