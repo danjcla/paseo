@@ -2132,6 +2132,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
     async promote(recipientId, messageId, urgency) {
       if (closed) throw new Error("Agent message delivery is closed");
+      const deadlineMs = currentTimeMs() + PROMOTE_ADMISSION_WAIT_MS;
       const before = inboxes.get(recipientId);
       const stopped = before ? watchForStop(before) : () => false;
       const unavailable = (): PromoteDeliveryResult => ({
@@ -2139,12 +2140,16 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           ? "already_dispatching"
           : "not_found",
       });
+      if (releasing.has(recipientId)) {
+        // A persisted dispatch takes ownership before the provider answers its
+        // request. Check that state without waiting behind the dispatch itself.
+        const records = await store.listByRecipient(recipientId);
+        const target = records.find((record) => record.id === messageId);
+        if (target?.state === "dispatching") return { status: "already_dispatching" };
+        if (!target) return unavailable();
+      }
       const activePromotion = activePromotions.get(recipientId);
-      if (
-        pendingPromotions.has(recipientId) ||
-        activePromotion === messageId ||
-        (activePromotion !== undefined && unavailable().status === "not_found")
-      ) {
+      if (pendingPromotions.has(recipientId) || activePromotion === messageId) {
         return unavailable();
       }
 
@@ -2159,13 +2164,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         resolveDispatched = resolve;
       });
       const dispatchedIds: string[] = [];
-      const deadlineMs = currentTimeMs() + PROMOTE_ADMISSION_WAIT_MS;
       let expired = false;
       let accepted = false;
       pendingPromotions.add(recipientId);
       // Do not persist urgency until this operation owns the recipient's dispatch lane.
       // Leave at most one reservation behind a stuck dispatch and void it on expiry.
-      const cancelDeadline = schedule(PROMOTE_ADMISSION_WAIT_MS, () => {
+      const cancelDeadline = schedule(Math.max(0, deadlineMs - currentTimeMs()), () => {
         expired = true;
         resolveAdmission(unavailable());
       });

@@ -4694,10 +4694,16 @@ test("an expired promotion never changes queue urgency after the dispatch lane r
   const clock = createClock();
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  const reserved = Promise.withResolvers<void>();
   const sent: string[][] = [];
+  let waitForReservation = false;
   const delivery = createAgentMessageDelivery({
     store: createMemoryAgentMessageQueueStore(),
-    schedule: clock.schedule,
+    schedule: (delay, callback) => {
+      const cancel = clock.schedule(delay, callback);
+      if (waitForReservation) reserved.resolve();
+      return cancel;
+    },
     isRunning: () => true,
     dispatch: async (request) => {
       sent.push([...request.messageIds]);
@@ -4723,7 +4729,9 @@ test("an expired promotion never changes queue urgency after the dispatch lane r
       text: "Stay in the queue",
       activeTurnBehavior: "queue",
     });
+    waitForReservation = true;
     const waiting = delivery.promote("agent", "m-2", "interrupt");
+    await reserved.promise;
     clock.advance(2_000);
     await expect(waiting).resolves.toEqual({ status: "already_dispatching" });
     await expect(delivery.promote("agent", "m-2", "interrupt")).resolves.toEqual({
