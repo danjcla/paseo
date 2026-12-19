@@ -40,6 +40,7 @@ import type {
 
 /** A message's quiet window closes this long after the latest arrival. */
 const QUIET_MS = 2000;
+const PROMOTE_ADMISSION_WAIT_MS = 2_000;
 /** Steady arrivals cannot keep a quiet window open longer than this. */
 const MAX_COLLECTING_MS = 10_000;
 /** Cooldown after a cooperative soft steer receives AgentTurnBusyError. */
@@ -263,6 +264,10 @@ interface Dependencies {
   /** Return a cancellation function. Production uses the daemon's event loop. */
   schedule?: (delayMs: number, callback: () => void) => () => void;
 }
+type PromoteDeliveryResult =
+  | { status: "promoted"; dispatched: Promise<readonly string[]> }
+  | { status: "not_found" | "already_dispatching" };
+
 export interface AgentMessageDelivery {
   /**
    * Restore the queues saved before the daemon stopped. Call before finish subscriptions,
@@ -298,10 +303,7 @@ export interface AgentMessageDelivery {
     recipientId: string,
     messageId: string,
     urgency: QueuedMessageUrgency,
-  ): Promise<
-    | { status: "promoted"; dispatched: Promise<readonly string[]> }
-    | { status: "not_found" | "already_dispatching" }
-  >;
+  ): Promise<PromoteDeliveryResult>;
   /** Drop the recipient's queue because the recipient is archived or deleted. */
   clearRecipient(recipientId: string): Promise<void>;
   /** Remove matching messages that the queue still owns before dispatcher handoff. */
@@ -539,6 +541,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     });
   const inboxes = new Map<string, Inbox>();
   const releasing = new Map<string, Promise<void>>();
+  const pendingPromotions = new Set<string>();
+  const activePromotions = new Map<string, string>();
   /** Store writes that no caller awaits. Shutdown waits for them. */
   const writes = new Set<Promise<void>>();
   const changeListeners = new Set<(recipientId: string) => void>();
@@ -2130,50 +2134,97 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       if (closed) throw new Error("Agent message delivery is closed");
       const before = inboxes.get(recipientId);
       const stopped = before ? watchForStop(before) : () => false;
-      const result = await store.promote(recipientId, messageId, urgency);
-      if (result.status !== "promoted") return { status: result.status };
-      const inbox = inboxes.get(recipientId);
-      // A Stop that arrived during the write cancels the promoted urgency in the store too.
-      if (!inbox || stopped()) {
-        const promotedIds = result.promoted.map((record) => record.id);
-        if (promotedIds.length > 0) {
-          void write(store.clearUrgency(recipientId, promotedIds), recipientId, promotedIds);
-        } else {
-          changed(recipientId);
-        }
-        return { status: "promoted", dispatched: Promise.resolve([]) };
+      const unavailable = (): PromoteDeliveryResult => ({
+        status: inboxes.get(recipientId)?.messages.some((message) => message.id === messageId)
+          ? "already_dispatching"
+          : "not_found",
+      });
+      const activePromotion = activePromotions.get(recipientId);
+      if (
+        pendingPromotions.has(recipientId) ||
+        activePromotion === messageId ||
+        (activePromotion !== undefined && unavailable().status === "not_found")
+      ) {
+        return unavailable();
       }
-      const promoted = new Set(result.promoted.map((record) => record.id));
-      for (const message of inbox.messages) {
-        if (!promoted.has(message.id)) continue;
-        message.urgency = urgency;
-        message.held = false;
-        message.promoted = true;
-        message.retryCoolingDown = false;
-      }
-      inbox.cancelTimer();
-      clearCap(inbox);
-      if (!inbox.messages.some((message) => message.retryCoolingDown)) {
-        clearRetryTimer(inbox);
-      }
-      inbox.phase = "waiting";
+
+      let resolveAdmission!: (result: PromoteDeliveryResult) => void;
+      let rejectAdmission!: (error: unknown) => void;
+      const admission = new Promise<PromoteDeliveryResult>((resolve, reject) => {
+        resolveAdmission = resolve;
+        rejectAdmission = reject;
+      });
       let resolveDispatched!: (ids: readonly string[]) => void;
       const dispatched = new Promise<readonly string[]>((resolve) => {
         resolveDispatched = resolve;
       });
       const dispatchedIds: string[] = [];
-      lineUp(recipientId, inbox, {
-        onDispatched: (ids) => {
-          dispatchedIds.push(...ids);
-        },
-        onDone: () => {
-          if (dispatchedIds.length === 0) {
-            changed(recipientId);
-          }
-          resolveDispatched(dispatchedIds);
-        },
+      const deadlineMs = currentTimeMs() + PROMOTE_ADMISSION_WAIT_MS;
+      let expired = false;
+      let accepted = false;
+      pendingPromotions.add(recipientId);
+      // Do not persist urgency until this operation owns the recipient's dispatch lane.
+      // Leave at most one reservation behind a stuck dispatch and void it on expiry.
+      const cancelDeadline = schedule(PROMOTE_ADMISSION_WAIT_MS, () => {
+        expired = true;
+        resolveAdmission(unavailable());
       });
-      return { status: "promoted", dispatched };
+      run(recipientId, async () => {
+        cancelDeadline();
+        pendingPromotions.delete(recipientId);
+        if (expired) return;
+        if (currentTimeMs() >= deadlineMs) {
+          resolveAdmission(unavailable());
+          return;
+        }
+        activePromotions.set(recipientId, messageId);
+        try {
+          if (closed || stopped()) {
+            resolveAdmission(unavailable());
+            return;
+          }
+          const result = await store.promote(recipientId, messageId, urgency);
+          if (result.status !== "promoted") {
+            resolveAdmission({ status: result.status });
+            return;
+          }
+          const inbox = inboxes.get(recipientId);
+          const promotedIds = result.promoted.map((record) => record.id);
+          accepted = true;
+          resolveAdmission({ status: "promoted", dispatched });
+          // A Stop that arrived during the write cancels persisted urgency too.
+          if (!inbox || stopped()) {
+            if (promotedIds.length > 0) {
+              await write(store.clearUrgency(recipientId, promotedIds), recipientId, promotedIds);
+            }
+            return;
+          }
+          const promoted = new Set(promotedIds);
+          for (const message of inbox.messages) {
+            if (!promoted.has(message.id)) continue;
+            message.urgency = urgency;
+            message.held = false;
+            message.promoted = true;
+            message.retryCoolingDown = false;
+          }
+          inbox.cancelTimer();
+          clearCap(inbox);
+          if (!inbox.messages.some((message) => message.retryCoolingDown)) {
+            clearRetryTimer(inbox);
+          }
+          inbox.phase = "waiting";
+          await advance(recipientId, inbox, [...inbox.messages], stopped, (ids) => {
+            dispatchedIds.push(...ids);
+          });
+        } catch (error) {
+          rejectAdmission(error);
+        } finally {
+          activePromotions.delete(recipientId);
+          resolveDispatched(dispatchedIds);
+          if (accepted && dispatchedIds.length === 0) changed(recipientId);
+        }
+      });
+      return admission;
     },
     async clearRecipient(recipientId) {
       // A copy: withdrawing takes the message out of the inbox.
