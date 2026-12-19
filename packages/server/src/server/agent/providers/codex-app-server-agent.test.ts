@@ -604,10 +604,18 @@ describe("Codex active-turn steering admission", () => {
     }
   });
 
-  test("times out an unidentified turn without sending a steer and accepts later turns", async () => {
+  test("times out a steer without losing late identification for Stop or later turns", async () => {
+    const interruptedTurns: string[] = [];
     const appServer = createFakeCodexAppServer({
       "turn/start": () => ({ turn: { id: "" } }),
       "turn/steer": () => ({ turnId: "native-next" }),
+      "turn/interrupt": (params) => {
+        const { turnId } = params as { turnId: string };
+        interruptedTurns.push(turnId);
+        return turnId
+          ? {}
+          : { __jsonRpcError: { code: -32600, message: "no active turn to interrupt" } };
+      },
     });
     const session = new CodexAppServerAgentSession(
       createConfig({ cwd: "/workspace/project" }),
@@ -624,9 +632,14 @@ describe("Codex active-turn steering admission", () => {
       expect(appServer.requests().filter(({ method }) => method === "turn/steer")).toEqual([]);
       vi.useRealTimers();
 
-      const completed = waitForNextEvent(session, "turn_completed");
-      appServer.completeTurn();
-      await completed;
+      const interrupt = session.interrupt();
+      void interrupt.catch(() => undefined);
+      await appServer.waitForRequest("turn/interrupt");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      appServer.startsTurn({ threadId: "thread-1", turnId: "native-late" });
+      await expect.poll(() => interruptedTurns).toEqual(["", "native-late"]);
+      appServer.completeTurn({ status: "interrupted" });
+      await interrupt;
       const second = await session.startTurn("NEXT");
       const started = waitForNextEvent(session, "turn_started");
       appServer.startsTurn({ threadId: "thread-1", turnId: "native-next" });

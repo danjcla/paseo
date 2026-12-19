@@ -5240,13 +5240,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         nativeTurnId = await Promise.race([
           pendingIdentification.promise,
           new Promise<null>((resolve) => {
-            timer = setTimeout(() => {
-              if (this.pendingForegroundTurnIdentification === pendingIdentification) {
-                this.pendingForegroundTurnIdentification = null;
-                pendingIdentification.resolve(null);
-              }
-              resolve(null);
-            }, TURN_IDENTIFICATION_WAIT_MS);
+            timer = setTimeout(() => resolve(null), TURN_IDENTIFICATION_WAIT_MS);
           }),
         ]);
       } finally {
