@@ -129,6 +129,15 @@ export function ComposerQueueTrack({
   );
 
   if (!view.title && !view.syncNotice) return null;
+  // Initial queue hydration can begin while a new chat mounts its transcript.
+  // Announce it without resizing the scroll viewport before any row is known.
+  if (!view.title && queue.status === "loading") {
+    return (
+      <Text accessibilityLiveRegion="polite" style={styles.initialSyncNotice}>
+        {view.syncNotice}
+      </Text>
+    );
+  }
 
   return (
     <View style={styles.track}>
@@ -295,6 +304,12 @@ function QueueRow({
 }
 
 const styles = StyleSheet.create((theme) => ({
+  initialSyncNotice: {
+    position: "absolute",
+    width: 1,
+    height: 1,
+    overflow: "hidden",
+  },
   // The composer's height is capped. When it runs out, the queue gives up height and its rows
   // scroll before the message input shrinks.
   track: {
