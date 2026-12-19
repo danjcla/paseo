@@ -92,6 +92,7 @@ const SHORTCUT_SECTIONS: readonly ShortcutSectionDefinition[] = [
       },
       { actionId: "paseo/workspace.tab.previous", labelKey: "settings.shortcuts.help.previousTab" },
       { actionId: "paseo/workspace.tab.next", labelKey: "settings.shortcuts.help.nextTab" },
+      { actionId: "paseo/tabs.find", labelKey: "settings.shortcuts.help.findAcrossTabs" },
       {
         actionId: "paseo/workspace.pane.split.right",
         labelKey: "settings.shortcuts.help.splitPaneRight",

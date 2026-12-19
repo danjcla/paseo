@@ -1,5 +1,6 @@
 import type { ActionDeclined, ActionHandler } from "@/actions";
 import { COMMAND_CENTER_FILES_SUBLIST_ID } from "@/command-center/sublist";
+import { useCrossTabFindStore } from "@/stores/cross-tab-find-store";
 import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
 import {
   buildNewWorkspaceRoute,
@@ -19,6 +20,7 @@ export const APP_SHELL_ACTION_IDS = [
   "paseo/settings.toggle",
   "paseo/command-center.toggle",
   "paseo/command-center.files",
+  "paseo/tabs.find",
   "paseo/shortcuts-dialog.toggle",
   "paseo/theme.cycle",
   "paseo/sidebar.toggle.left",
@@ -113,6 +115,16 @@ export function createAppShellRuns(shell: AppShell): AppShellRuns {
       useKeyboardShortcutsStore
         .getState()
         .setCommandCenterOpen(true, { sublistId: COMMAND_CENTER_FILES_SUBLIST_ID });
+    },
+    "paseo/tabs.find": () => {
+      const store = useCrossTabFindStore.getState();
+      if (store.open) {
+        store.closeFind();
+        return;
+      }
+      store.openFind({
+        scope: parseHostWorkspaceRouteFromPathname(shell.pathname()) ? "workspace" : "all",
+      });
     },
     "paseo/shortcuts-dialog.toggle": () => {
       const store = useKeyboardShortcutsStore.getState();

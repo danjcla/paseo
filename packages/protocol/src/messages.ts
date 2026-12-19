@@ -5924,6 +5924,9 @@ export const AgentTimelineSearchResponseMessageSchema = z.object({
         // Estimated occurrences in the message; the client verifies against rendered text.
         // COMPAT(timelineSearchCount): added in v0.9.0, remove optional after 2027-09-22.
         count: z.number().int().positive().optional(),
+        // Plain-text excerpt around the first match in the message for cross-tab result previews.
+        // COMPAT(timelineSearchSnippet): optional for hosts that do not emit snippets.
+        snippet: z.string().optional(),
       }),
     ),
     nextCursor: z.number().int().nonnegative().nullable(),

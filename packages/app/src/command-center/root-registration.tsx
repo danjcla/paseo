@@ -13,6 +13,7 @@ import Keyboard from "lucide-react-native/icons/keyboard";
 import Palette from "lucide-react-native/icons/palette";
 import PanelLeft from "lucide-react-native/icons/panel-left";
 import Plus from "lucide-react-native/icons/plus";
+import Search from "lucide-react-native/icons/search";
 import Settings from "lucide-react-native/icons/settings";
 import { withUnistyles } from "react-native-unistyles";
 import { useThemeOptions } from "@/appearance/theme-options";
@@ -66,6 +67,9 @@ const ThemedPanelLeft = withUnistyles(PanelLeft, (theme) => ({
 const ThemedArrowLeftRight = withUnistyles(ArrowLeftRight, (theme) => ({
   color: theme.colors.foregroundMuted,
 }));
+const ThemedSearch = withUnistyles(Search, (theme) => ({
+  color: theme.colors.foregroundMuted,
+}));
 const BrowserHostCopyIcon = getCommandCenterIcon(Copy);
 const ThemeIcon = getCommandCenterIcon(Palette);
 
@@ -111,6 +115,10 @@ function PanelLeftIcon({ size }: CommandCenterIconProps) {
 
 function SwitchWorkspaceIcon({ size }: CommandCenterIconProps) {
   return <ThemedArrowLeftRight size={size} strokeWidth={2.2} />;
+}
+
+function FindAcrossTabsIcon({ size }: CommandCenterIconProps) {
+  return <ThemedSearch size={size} strokeWidth={2.2} />;
 }
 
 export function CommandCenterRootActions() {
@@ -196,6 +204,25 @@ export function CommandCenterRootActions() {
           sectionTitle: t("shell.commandCenter.actions"),
           icon: SwitchWorkspaceIcon,
           shortcutKeys: shortcutKeys("paseo/workspace.switcher.next"),
+        },
+      },
+      {
+        id: "find-across-tabs",
+        group: "actions",
+        groupRank: 0,
+        rank: 1.8,
+        keywords: ["find", "search", "tabs", "chats", "transcript", "history", "cross-tab"],
+        visibility: "always",
+        run: () => {
+          clearCommandCenterFocusRestoreElement();
+          actionRegistry.dispatch("paseo/tabs.find");
+        },
+        presentation: {
+          kind: "action",
+          title: t("crossTabFind.title"),
+          sectionTitle: t("shell.commandCenter.actions"),
+          icon: FindAcrossTabsIcon,
+          shortcutKeys: shortcutKeys("paseo/tabs.find"),
         },
       },
       {

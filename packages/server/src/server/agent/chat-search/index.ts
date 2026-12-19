@@ -5,10 +5,13 @@ import { projectTimelineRows } from "../timeline-projection.js";
 
 const markdown = new MarkdownIt({ html: false });
 const PAGE_SIZE = 200;
+const SNIPPET_MAX_CHARS = 160;
+const SNIPPET_LEAD_CHARS = 50;
 interface SearchLocation {
   seq: number;
   role: "user" | "assistant";
   count: number;
+  snippet?: string;
 }
 interface SearchInput {
   rows: readonly AgentTimelineRow[];
@@ -51,9 +54,52 @@ function searchPattern(query: string): RegExp {
 }
 
 function countMatches(text: string, pattern: RegExp): number {
+  pattern.lastIndex = 0;
   let count = 0;
   for (const _ of text.matchAll(pattern)) count += 1;
   return count;
+}
+
+function clipWithoutSplittingSurrogate(text: string, start: number, end: number): string {
+  let safeStart = start;
+  let safeEnd = end;
+  if (safeStart > 0 && safeStart < text.length) {
+    const code = text.charCodeAt(safeStart);
+    if (code >= 0xdc00 && code <= 0xdfff) safeStart += 1;
+  }
+  if (safeEnd > safeStart && safeEnd < text.length) {
+    const code = text.charCodeAt(safeEnd - 1);
+    if (code >= 0xd800 && code <= 0xdbff) safeEnd -= 1;
+  }
+  return text.slice(safeStart, safeEnd);
+}
+
+function extractSearchSnippet(
+  blocks: readonly string[],
+  pattern: RegExp,
+  maxChars = SNIPPET_MAX_CHARS,
+): string | undefined {
+  const snippetPattern = new RegExp(pattern.source, pattern.flags);
+  let fallback: string | undefined;
+  for (const block of blocks) {
+    const normalized = block.replace(/\s+/g, " ").trim();
+    if (!normalized) continue;
+    if (fallback === undefined) fallback = normalized;
+    snippetPattern.lastIndex = 0;
+    const match = snippetPattern.exec(normalized);
+    if (!match) continue;
+    if (normalized.length <= maxChars) return normalized;
+    let start = Math.max(0, match.index - SNIPPET_LEAD_CHARS);
+    let end = Math.min(normalized.length, start + maxChars);
+    if (end - start < maxChars && start > 0) {
+      start = Math.max(0, end - maxChars);
+    }
+    const body = clipWithoutSplittingSurrogate(normalized, start, end).trim();
+    return `${start > 0 ? "…" : ""}${body}${end < normalized.length ? "…" : ""}`;
+  }
+  if (fallback === undefined) return undefined;
+  if (fallback.length <= maxChars) return fallback;
+  return `${clipWithoutSplittingSurrogate(fallback, 0, maxChars).trim()}…`;
 }
 
 export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
@@ -72,10 +118,12 @@ export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
       if (locations.length === PAGE_SIZE) {
         return { locations, nextCursor: locations[PAGE_SIZE - 1]!.seq };
       }
+      const snippet = extractSearchSnippet(blocks, pattern);
       locations.push({
         seq: entry.seqEnd,
         role: item.type === "user_message" ? "user" : "assistant",
         count,
+        ...(snippet !== undefined ? { snippet } : {}),
       });
     }
     if (performance.now() - lastYield >= 8) {

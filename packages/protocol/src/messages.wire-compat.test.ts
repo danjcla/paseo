@@ -13,6 +13,7 @@ import {
   WorkspaceSetupSnapshotSchema,
   WorkspaceSetupProgressMessageSchema,
   AgentTimelineEntryPayloadSchema,
+  AgentTimelineSearchResponseMessageSchema,
   CheckoutStatusResponseSchema,
   BranchSuggestionsRequestSchema,
   WorkspaceBaseBranchSetRequestSchema,
@@ -964,5 +965,32 @@ describe("daemon tools config wire compatibility", () => {
       mcp: { injectIntoAgents: false },
       browserTools: { enabled: true },
     });
+  });
+
+  test("timeline search responses accept locations with and without snippet", () => {
+    const base = {
+      type: "agent.timeline.search.response",
+      payload: {
+        requestId: "req-1",
+        agentId: "agent-1",
+        epoch: "epoch-1",
+        locations: [{ seq: 3, role: "assistant", count: 2 }],
+        nextCursor: null,
+        error: null,
+      },
+    };
+    expect(
+      AgentTimelineSearchResponseMessageSchema.parse(base).payload.locations[0]?.snippet,
+    ).toBeUndefined();
+    const withSnippet = {
+      ...base,
+      payload: {
+        ...base.payload,
+        locations: [{ seq: 3, role: "assistant", count: 2, snippet: "…match preview…" }],
+      },
+    };
+    expect(
+      AgentTimelineSearchResponseMessageSchema.parse(withSnippet).payload.locations[0]?.snippet,
+    ).toBe("…match preview…");
   });
 });

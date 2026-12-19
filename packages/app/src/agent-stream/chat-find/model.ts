@@ -135,6 +135,28 @@ export class ChatFindModel {
       void this.search(signal);
     }, 120);
   };
+  readonly openAndJumpToSeq = (query: string, targetSeq: number | null) => {
+    this.cancel();
+    this.locations = [];
+    this.resultEpoch = null;
+    this.searchedRewindSeq = undefined;
+    this.resolved.clear();
+    this.current = -1;
+    this.inMessage = { occurrence: 0, count: 0 };
+    const trimmed = query.trim();
+    this.publish({
+      open: true,
+      query,
+      phase: trimmed ? "searching" : "idle",
+      selectedItemId: null,
+      occurrence: 0,
+      count: 0,
+      failure: null,
+    });
+    if (!trimmed) return;
+    const signal = this.abort.signal;
+    void this.search(signal, targetSeq ?? undefined);
+  };
   readonly retry = () => this.setQuery(this.state.query);
   private fail(error: unknown, signal: AbortSignal) {
     if (signal.aborted) return;
@@ -148,7 +170,7 @@ export class ChatFindModel {
       failure: error instanceof ChatFindFailureError ? error.failure : "connection",
     });
   }
-  private async search(signal: AbortSignal) {
+  private async search(signal: AbortSignal, preferredSeq?: number) {
     this.searchedRewindSeq = this.rewindSeq;
     try {
       let cursor: number | undefined;
@@ -169,7 +191,17 @@ export class ChatFindModel {
         );
         cursor = result.nextCursor ?? undefined;
       } while (cursor !== undefined);
-      await this.navigate(0, 1, signal);
+      let startIndex = 0;
+      if (preferredSeq !== undefined && this.locations.length > 0) {
+        const exactIndex = this.locations.findIndex((loc) => loc.seq === preferredSeq);
+        if (exactIndex >= 0) {
+          startIndex = exactIndex;
+        } else {
+          const nextIndex = this.locations.findIndex((loc) => loc.seq >= preferredSeq);
+          startIndex = nextIndex >= 0 ? nextIndex : 0;
+        }
+      }
+      await this.navigate(startIndex, 1, signal);
     } catch (error) {
       this.fail(error, signal);
     }
