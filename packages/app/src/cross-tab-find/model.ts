@@ -1,10 +1,20 @@
 import type { AgentTimelineSearchPayload } from "@getpaseo/client/internal/daemon-client";
-import type { CrossTabFindScope } from "@/stores/cross-tab-find-store";
+import {
+  MAX_CHAT_SEARCH_QUERY_LENGTH,
+  MAX_CHAT_SEARCH_QUERY_TOKENS,
+} from "@getpaseo/protocol/messages";
+import {
+  clampChatSearchQuery,
+  clipWithoutSplittingSurrogate,
+  type CrossTabFindScope,
+} from "@/stores/cross-tab-find-store";
 import type { CrossTabSearchTarget, ResolvedCrossTabTargets } from "./targets";
 
 export const CROSS_TAB_DEBOUNCE_MS = 180;
 export const CROSS_TAB_CONCURRENCY = 6;
 export const CROSS_TAB_MAX_LOCATIONS_PER_TAB = 50;
+export const SNIPPET_FALLBACK_MAX_CHARS = 160;
+const SNIPPET_FALLBACK_LEAD_CHARS = 50;
 
 export interface CrossTabMatchItem {
   seq: number;
@@ -28,6 +38,7 @@ export interface CrossTabFlatMatch {
 export interface CrossTabFindSnapshot {
   query: string;
   scope: CrossTabFindScope;
+  resolved: boolean;
   phase: "idle" | "searching" | "ready";
   totalTabs: number;
   completedTabs: number;
@@ -52,6 +63,7 @@ export interface CrossTabFindOperations {
     target: CrossTabSearchTarget,
     seq: number,
     role: "user" | "assistant",
+    query: string,
   ) => string | null;
   debounceMs?: number;
   concurrency?: number;
@@ -67,11 +79,48 @@ function escapeRegExp(part: string): string {
   return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+export function buildHighlightPattern(query: string): RegExp | null {
+  const clamped = clampChatSearchQuery(query.trim(), MAX_CHAT_SEARCH_QUERY_LENGTH);
+  if (!clamped) return null;
+  const parts = clamped.split(/\s+/).filter(Boolean).slice(0, MAX_CHAT_SEARCH_QUERY_TOKENS);
+  if (parts.length === 0) return null;
+  try {
+    return new RegExp(parts.map(escapeRegExp).join("\\s+"), "giu");
+  } catch {
+    return null;
+  }
+}
+
+/** Extracts a surrogate-pair-safe preview snippet around the first query match. */
+export function extractFallbackSnippet(
+  text: string,
+  query: string,
+  maxChars = SNIPPET_FALLBACK_MAX_CHARS,
+): string | null {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) return null;
+  if (normalized.length <= maxChars) return normalized;
+  const pattern = buildHighlightPattern(query);
+  const match = pattern?.exec(normalized);
+  if (!match) {
+    return `${clipWithoutSplittingSurrogate(normalized, 0, maxChars - 1).trimEnd()}…`;
+  }
+  const leadBudget = Math.max(0, Math.min(SNIPPET_FALLBACK_LEAD_CHARS, maxChars - match[0].length));
+  let start = Math.max(0, match.index - leadBudget);
+  const windowChars = Math.max(maxChars, Math.min(match[0].length, MAX_CHAT_SEARCH_QUERY_LENGTH));
+  const end = Math.min(normalized.length, start + windowChars);
+  if (end - start < maxChars && start > 0) {
+    start = Math.max(0, end - maxChars);
+  }
+  const body = clipWithoutSplittingSurrogate(normalized, start, end).trim();
+  return `${start > 0 ? "…" : ""}${body}${end < normalized.length ? "…" : ""}`;
+}
+
 /** Splits `text` into plain/matched spans for safe React rendering without HTML injection. */
 export function findHighlightSegments(text: string, query: string): HighlightSegment[] {
-  const parts = query.trim().split(/\s+/).filter(Boolean);
-  if (!text || parts.length === 0) return [{ text, match: false }];
-  const pattern = new RegExp(parts.map(escapeRegExp).join("\\s+"), "giu");
+  if (!text) return [{ text, match: false }];
+  const pattern = buildHighlightPattern(query);
+  if (!pattern) return [{ text, match: false }];
   const segments: HighlightSegment[] = [];
   let cursor = 0;
   for (const match of text.matchAll(pattern)) {
@@ -100,21 +149,24 @@ function flattenGroups(groups: readonly CrossTabTabResultGroup[]): CrossTabFlatM
   return flat;
 }
 
+const INITIAL_SNAPSHOT: CrossTabFindSnapshot = {
+  query: "",
+  scope: "workspace",
+  resolved: false,
+  phase: "idle",
+  totalTabs: 0,
+  completedTabs: 0,
+  disconnectedTabCount: 0,
+  failedTabs: 0,
+  hasTruncatedTabs: false,
+  totalMatchCount: 0,
+  groups: [],
+  flatMatches: [],
+  activeFlatIndex: 0,
+};
+
 export class CrossTabFindModel {
-  private state: CrossTabFindSnapshot = {
-    query: "",
-    scope: "workspace",
-    phase: "idle",
-    totalTabs: 0,
-    completedTabs: 0,
-    disconnectedTabCount: 0,
-    failedTabs: 0,
-    hasTruncatedTabs: false,
-    totalMatchCount: 0,
-    groups: [],
-    flatMatches: [],
-    activeFlatIndex: 0,
-  };
+  private state: CrossTabFindSnapshot = INITIAL_SNAPSHOT;
   private listeners = new Set<() => void>();
   private abort = new AbortController();
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -153,14 +205,23 @@ export class CrossTabFindModel {
     clearTimeout(this.timer);
   };
 
+  readonly reset = () => {
+    this.cancel();
+    if (this.state === INITIAL_SNAPSHOT) return;
+    this.state = INITIAL_SNAPSHOT;
+    this.listeners.forEach((listener) => listener());
+  };
+
   readonly start = (scope: CrossTabFindScope, query: string, immediate = false) => {
     this.cancel();
-    const trimmed = query.trim();
+    const boundedQuery = clampChatSearchQuery(query);
+    const trimmed = clampChatSearchQuery(boundedQuery.trim());
     if (!trimmed) {
       const resolved = this.operations.resolveTargets(scope);
       this.publish({
-        query,
+        query: boundedQuery,
         scope,
+        resolved: true,
         phase: "idle",
         totalTabs: resolved.targets.length,
         completedTabs: 0,
@@ -179,8 +240,9 @@ export class CrossTabFindModel {
     const activeRunId = this.runId;
     const signal = this.abort.signal;
     this.publish({
-      query,
+      query: boundedQuery,
       scope,
+      resolved: true,
       phase: resolved.targets.length > 0 ? "searching" : "ready",
       totalTabs: resolved.targets.length,
       completedTabs: 0,
@@ -314,7 +376,7 @@ export class CrossTabFindModel {
         }
         const snippet =
           location.snippet?.trim() ||
-          this.operations.fallbackSnippet?.(target, location.seq, location.role) ||
+          this.operations.fallbackSnippet?.(target, location.seq, location.role, query) ||
           null;
         matches.push({
           seq: location.seq,
@@ -324,13 +386,20 @@ export class CrossTabFindModel {
           snippet,
         });
       }
-      if (payload.nextCursor !== null) {
+      const advances =
+        payload.nextCursor !== null &&
+        payload.locations.length > 0 &&
+        (cursor === undefined || payload.nextCursor > cursor);
+      if (advances && payload.nextCursor !== null) {
         if (matches.length >= this.maxLocationsPerTab) {
           truncated = true;
           break;
         }
         cursor = payload.nextCursor;
       } else {
+        if (payload.nextCursor !== null && matches.length >= this.maxLocationsPerTab) {
+          truncated = true;
+        }
         cursor = undefined;
       }
     } while (cursor !== undefined);

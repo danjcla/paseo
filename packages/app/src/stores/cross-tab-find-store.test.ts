@@ -1,3 +1,4 @@
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import { beforeEach, describe, expect, it } from "vitest";
 import { PENDING_CHAT_FIND_JUMP_TTL_MS, useCrossTabFindStore } from "./cross-tab-find-store";
 
@@ -61,5 +62,15 @@ describe("useCrossTabFindStore", () => {
         .consumeJump("srv-a", "agent-1", 1_000 + PENDING_CHAT_FIND_JUMP_TTL_MS + 1),
     ).toBeNull();
     expect(useCrossTabFindStore.getState().pendingJump).toBeNull();
+  });
+
+  it("clamps oversized queries without splitting UTF-16 surrogate pairs", () => {
+    const straddlingEmoji = `${"a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH - 1)}😀tail`;
+    useCrossTabFindStore.getState().openFind({ query: straddlingEmoji });
+    const stored = useCrossTabFindStore.getState().query;
+    expect(stored.length).toBe(MAX_CHAT_SEARCH_QUERY_LENGTH - 1);
+    expect(stored).not.toMatch(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+    );
   });
 });

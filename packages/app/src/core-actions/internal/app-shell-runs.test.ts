@@ -25,6 +25,7 @@ const STATUS_VISUAL_TARGETS = [
 interface ShellState {
   pathname?: string;
   isMobile?: boolean;
+  isWeb?: boolean;
   selectedWorkspace?: SidebarShortcutWorkspaceTarget | null;
   sidebarTargets?: readonly SidebarShortcutWorkspaceTarget[];
   hasLastWorkspace?: boolean;
@@ -42,6 +43,7 @@ function createShell(state: ShellState = {}) {
   const shell: AppShell = {
     pathname: () => state.pathname ?? "/h/srv/workspace/ws-2",
     isMobile: () => state.isMobile ?? false,
+    isWeb: () => state.isWeb ?? true,
     router: {
       push: (route) => did.push(["router-push", route]),
       replace: (route) => did.push(["router-replace", route]),
@@ -311,6 +313,24 @@ describe("toggle dialogs", () => {
     const { actions } = createShell({ pathname: "/settings" });
     expect(actions.dispatch("paseo/tabs.find")).toBe(true);
     expect(useCrossTabFindStore.getState()).toMatchObject({ open: true, scope: "all" });
+  });
+
+  it("declines cross-tab find on native iOS/Android where CrossTabFindHost is unsupported", () => {
+    const { actions } = createShell({ pathname: "/h/srv/workspace/ws-2", isWeb: false });
+    expect(actions.dispatch("paseo/tabs.find")).toBe(false);
+    expect(useCrossTabFindStore.getState().open).toBe(false);
+  });
+
+  it("keeps Command Center and Cross-Tab Find mutually exclusive", () => {
+    const { actions } = createShell({ pathname: "/h/srv/workspace/ws-2" });
+    actions.dispatch("paseo/tabs.find");
+    expect(useCrossTabFindStore.getState().open).toBe(true);
+    actions.dispatch("paseo/command-center.toggle");
+    expect(useKeyboardShortcutsStore.getState().commandCenterOpen).toBe(true);
+    expect(useCrossTabFindStore.getState().open).toBe(false);
+    actions.dispatch("paseo/tabs.find");
+    expect(useCrossTabFindStore.getState().open).toBe(true);
+    expect(useKeyboardShortcutsStore.getState().commandCenterOpen).toBe(false);
   });
 });
 

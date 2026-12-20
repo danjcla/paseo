@@ -1,5 +1,6 @@
 import type { ActionDeclined, ActionHandler } from "@/actions";
 import { COMMAND_CENTER_FILES_SUBLIST_ID } from "@/command-center/sublist";
+import { isWeb } from "@/constants/platform";
 import { useCrossTabFindStore } from "@/stores/cross-tab-find-store";
 import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
 import {
@@ -41,6 +42,7 @@ export type AppShellRuns = Readonly<Record<AppShellActionId, ActionHandler>>;
 export interface AppShell {
   pathname(): string;
   isMobile(): boolean;
+  isWeb?(): boolean;
   router: {
     push(route: string): void;
     replace(route: string): void;
@@ -106,22 +108,29 @@ export function createAppShellRuns(shell: AppShell): AppShellRuns {
     },
     "paseo/command-center.toggle": () => {
       const store = useKeyboardShortcutsStore.getState();
-      store.setCommandCenterOpen(!store.commandCenterOpen);
+      const nextOpen = !store.commandCenterOpen;
+      if (nextOpen) {
+        useCrossTabFindStore.getState().closeFind();
+      }
+      store.setCommandCenterOpen(nextOpen);
     },
     "paseo/command-center.files": () => {
       if (!parseHostWorkspaceRouteFromPathname(shell.pathname())) {
         return shell.dispatch("paseo/workspace.project.pick") ? undefined : DECLINED;
       }
+      useCrossTabFindStore.getState().closeFind();
       useKeyboardShortcutsStore
         .getState()
         .setCommandCenterOpen(true, { sublistId: COMMAND_CENTER_FILES_SUBLIST_ID });
     },
     "paseo/tabs.find": () => {
+      if (!(shell.isWeb?.() ?? isWeb)) return DECLINED;
       const store = useCrossTabFindStore.getState();
       if (store.open) {
         store.closeFind();
         return;
       }
+      useKeyboardShortcutsStore.getState().setCommandCenterOpen(false);
       store.openFind({
         scope: parseHostWorkspaceRouteFromPathname(shell.pathname()) ? "workspace" : "all",
       });

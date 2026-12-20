@@ -1,5 +1,9 @@
 import MarkdownIt from "markdown-it";
 import { setImmediate } from "node:timers/promises";
+import {
+  MAX_CHAT_SEARCH_QUERY_LENGTH,
+  MAX_CHAT_SEARCH_QUERY_TOKENS,
+} from "@getpaseo/protocol/messages";
 import type { AgentTimelineRow } from "../agent-timeline-store-types.js";
 import { projectTimelineRows } from "../timeline-projection.js";
 
@@ -17,6 +21,7 @@ interface SearchInput {
   rows: readonly AgentTimelineRow[];
   query: string;
   cursor?: number;
+  signal?: AbortSignal;
 }
 
 // Discovery is deliberately approximate. Only the client can verify displayed text, so
@@ -44,22 +49,6 @@ function searchableBlocks(text: string): string[] {
     .filter(Boolean);
 }
 
-function searchPattern(query: string): RegExp {
-  const source = query
-    .trim()
-    .split(/\s+/)
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-    .join("\\s+");
-  return new RegExp(source, "giu");
-}
-
-function countMatches(text: string, pattern: RegExp): number {
-  pattern.lastIndex = 0;
-  let count = 0;
-  for (const _ of text.matchAll(pattern)) count += 1;
-  return count;
-}
-
 function clipWithoutSplittingSurrogate(text: string, start: number, end: number): string {
   let safeStart = start;
   let safeEnd = end;
@@ -72,6 +61,26 @@ function clipWithoutSplittingSurrogate(text: string, start: number, end: number)
     if (code >= 0xd800 && code <= 0xdbff) safeEnd -= 1;
   }
   return text.slice(safeStart, safeEnd);
+}
+
+export function buildQueryRegex(query: string): RegExp | null {
+  const clamped = clipWithoutSplittingSurrogate(query.trim(), 0, MAX_CHAT_SEARCH_QUERY_LENGTH);
+  if (!clamped) return null;
+  const parts = clamped.split(/\s+/).filter(Boolean).slice(0, MAX_CHAT_SEARCH_QUERY_TOKENS);
+  if (parts.length === 0) return null;
+  const source = parts.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+  try {
+    return new RegExp(source, "giu");
+  } catch {
+    return null;
+  }
+}
+
+function countMatches(text: string, pattern: RegExp): number {
+  pattern.lastIndex = 0;
+  let count = 0;
+  for (const _ of text.matchAll(pattern)) count += 1;
+  return count;
 }
 
 function extractSearchSnippet(
@@ -89,8 +98,10 @@ function extractSearchSnippet(
     const match = snippetPattern.exec(normalized);
     if (!match) continue;
     if (normalized.length <= maxChars) return normalized;
-    let start = Math.max(0, match.index - SNIPPET_LEAD_CHARS);
-    let end = Math.min(normalized.length, start + maxChars);
+    const leadBudget = Math.max(0, Math.min(SNIPPET_LEAD_CHARS, maxChars - match[0].length));
+    let start = Math.max(0, match.index - leadBudget);
+    const windowChars = Math.max(maxChars, Math.min(match[0].length, MAX_CHAT_SEARCH_QUERY_LENGTH));
+    const end = Math.min(normalized.length, start + windowChars);
     if (end - start < maxChars && start > 0) {
       start = Math.max(0, end - maxChars);
     }
@@ -102,12 +113,14 @@ function extractSearchSnippet(
   return `${clipWithoutSplittingSurrogate(fallback, 0, maxChars).trim()}…`;
 }
 
-export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
+export async function searchTimeline({ rows, query, cursor = 0, signal }: SearchInput) {
   const locations: SearchLocation[] = [];
-  if (!query.trim()) return { locations, nextCursor: null };
-  const pattern = searchPattern(query);
+  if (signal?.aborted) return { locations, nextCursor: null };
+  const pattern = buildQueryRegex(query);
+  if (!pattern) return { locations, nextCursor: null };
   let lastYield = performance.now();
   for (const entry of projectTimelineRows({ rows, mode: "projected" })) {
+    if (signal?.aborted) return { locations, nextCursor: null };
     if (entry.seqEnd <= cursor) continue;
     const item = entry.item;
     if (item.type !== "user_message" && item.type !== "assistant_message") continue;
@@ -128,6 +141,7 @@ export async function searchTimeline({ rows, query, cursor = 0 }: SearchInput) {
     }
     if (performance.now() - lastYield >= 8) {
       await setImmediate();
+      if (signal?.aborted) return { locations, nextCursor: null };
       lastYield = performance.now();
     }
   }

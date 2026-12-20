@@ -506,3 +506,34 @@ it("falls back to the next seq when the requested seq is absent and handles null
     model.close();
   }
 });
+
+it("clamps oversized queries and breaks out of non-advancing pagination cursors", async () => {
+  const seenQueries: string[] = [];
+  let pages = 0;
+  const model = new ChatFindModel({
+    async search(query, cursor) {
+      seenQueries.push(query);
+      pages += 1;
+      if (cursor === undefined) {
+        return { ...response([{ seq: 3, role: "assistant", count: 1 }]), nextCursor: 3 };
+      }
+      // Misbehaving daemon returns nextCursor <= cursor (3 <= 3):
+      return { ...response([{ seq: 3, role: "assistant", count: 1 }]), nextCursor: 3 };
+    },
+    async load() {},
+    async reveal() {
+      return { count: 1, occurrence: 0 };
+    },
+    clear() {},
+  });
+  try {
+    model.updateHistory("epoch", [message(3)], null);
+    model.openAndJumpToSeq("x".repeat(800), 3);
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(seenQueries[0]?.length).toBe(512);
+    expect(pages).toBe(2);
+    expect(model.getSnapshot().selectedItemId).toBe("row-3");
+  } finally {
+    model.close();
+  }
+});

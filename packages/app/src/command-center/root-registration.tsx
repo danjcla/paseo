@@ -18,12 +18,14 @@ import Settings from "lucide-react-native/icons/settings";
 import { withUnistyles } from "react-native-unistyles";
 import { useThemeOptions } from "@/appearance/theme-options";
 import { useIsCompactFormFactor } from "@/constants/layout";
+import { isWeb } from "@/constants/platform";
 import { useToast } from "@/contexts/toast-context";
 import { getDesktopHost } from "@/desktop/host";
 import { useOpenAddProject } from "@/hooks/use-open-add-project";
 import { useImportSession } from "@/hooks/use-import-session";
 import { useHardwareKeyboardPresent } from "@/keyboard";
 import { displayKeysFor, getDisplayPlatform, useKeybindings } from "@/keyboard";
+import { useCrossTabFindStore } from "@/stores/cross-tab-find-store";
 import { useKeyboardShortcutsStore } from "@/stores/keyboard-shortcuts-store";
 import { usePanelStore } from "@/stores/panel-store";
 import { useSidebarViewStore } from "@/stores/sidebar-view-store";
@@ -206,25 +208,31 @@ export function CommandCenterRootActions() {
           shortcutKeys: shortcutKeys("paseo/workspace.switcher.next"),
         },
       },
-      {
-        id: "find-across-tabs",
-        group: "actions",
-        groupRank: 0,
-        rank: 1.8,
-        keywords: ["find", "search", "tabs", "chats", "transcript", "history", "cross-tab"],
-        visibility: "always",
-        run: () => {
-          clearCommandCenterFocusRestoreElement();
-          actionRegistry.dispatch("paseo/tabs.find");
-        },
-        presentation: {
-          kind: "action",
-          title: t("crossTabFind.title"),
-          sectionTitle: t("shell.commandCenter.actions"),
-          icon: FindAcrossTabsIcon,
-          shortcutKeys: shortcutKeys("paseo/tabs.find"),
-        },
-      },
+      ...(isWeb
+        ? [
+            {
+              id: "find-across-tabs",
+              group: "actions" as const,
+              groupRank: 0,
+              rank: 1.8,
+              keywords: ["find", "search", "tabs", "chats", "transcript", "history", "cross-tab"],
+              visibility: "always" as const,
+              run: () => {
+                clearCommandCenterFocusRestoreElement();
+                useCrossTabFindStore.getState().openFind({
+                  scope: activeWorkspaceSelection ? "workspace" : "all",
+                });
+              },
+              presentation: {
+                kind: "action" as const,
+                title: t("crossTabFind.title"),
+                sectionTitle: t("shell.commandCenter.actions"),
+                icon: FindAcrossTabsIcon,
+                shortcutKeys: shortcutKeys("paseo/tabs.find"),
+              },
+            },
+          ]
+        : []),
       {
         id: "import-session",
         group: "actions",

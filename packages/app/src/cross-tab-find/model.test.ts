@@ -1,6 +1,7 @@
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import { describe, expect, it } from "vitest";
 import type { AgentTimelineSearchPayload } from "@getpaseo/client/internal/daemon-client";
-import { CrossTabFindModel, findHighlightSegments } from "./model";
+import { CrossTabFindModel, extractFallbackSnippet, findHighlightSegments } from "./model";
 import type { CrossTabSearchTarget } from "./targets";
 
 function target(id: string, title = id): CrossTabSearchTarget {
@@ -52,6 +53,32 @@ describe("findHighlightSegments", () => {
       { text: "plain text", match: false },
     ]);
   });
+
+  it("never throws V8 RegExp stack overflow on multi-thousand-token queries", () => {
+    const hugeQuery = Array.from({ length: 5000 }, () => "a").join(" ");
+    expect(() => findHighlightSegments("some text with a b c", hugeQuery)).not.toThrow();
+    expect(findHighlightSegments("no match here", hugeQuery)).toEqual([
+      { text: "no match here", match: false },
+    ]);
+  });
+});
+
+describe("extractFallbackSnippet", () => {
+  it("slices around matches past 160 chars without splitting surrogate pairs and keeps >110-char tokens intact", () => {
+    const emojiWall = `${"a".repeat(158)}😀${"b".repeat(80)}`;
+    const headClip = extractFallbackSnippet(emojiWall, "unmatched_query");
+    expect(headClip).not.toMatch(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+    );
+
+    const longToken = `https://example.com/path/${"q".repeat(115)}`;
+    const deepMatch = `${"intro ".repeat(40)}😀 ${longToken} 😀${"outro ".repeat(30)}`;
+    const snippet = extractFallbackSnippet(deepMatch, longToken);
+    expect(snippet).toContain(longToken);
+    expect(snippet).not.toMatch(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
+    );
+  });
 });
 
 describe("CrossTabFindModel", () => {
@@ -77,7 +104,8 @@ describe("CrossTabFindModel", () => {
           { seq: 3, role: "assistant", count: 1, snippet: "found needle here" },
         ]);
       },
-      fallbackSnippet: (t, seq) => (t.agentId === "a4" && seq === 8 ? "local fallback" : null),
+      fallbackSnippet: (t, seq, _role, q) =>
+        t.agentId === "a4" && seq === 8 ? `local fallback (${q})` : null,
     });
 
     model.start("workspace", "needle", true);
@@ -92,7 +120,7 @@ describe("CrossTabFindModel", () => {
     expect(snap.totalMatchCount).toBe(3);
     expect(snap.groups.map((g) => g.target.agentId)).toEqual(["a1", "a4"]);
     expect(snap.groups[0]?.matches[0]?.snippet).toBe("found needle here");
-    expect(snap.groups[1]?.matches[0]?.snippet).toBe("local fallback");
+    expect(snap.groups[1]?.matches[0]?.snippet).toBe("local fallback (needle)");
 
     model.moveSelection(1);
     expect(model.getSelectedMatch()?.target.agentId).toBe("a4");
@@ -100,6 +128,40 @@ describe("CrossTabFindModel", () => {
     expect(model.getSelectedMatch()?.target.agentId).toBe("a1");
     model.moveSelection(-1);
     expect(model.getSelectedMatch()?.target.agentId).toBe("a4");
+
+    model.reset();
+    expect(model.getSnapshot()).toMatchObject({
+      query: "",
+      resolved: false,
+      phase: "idle",
+      groups: [],
+      flatMatches: [],
+      totalMatchCount: 0,
+    });
+  });
+
+  it("clamps oversized queries before dispatching searchTab RPCs and stops non-advancing pagination cursors", async () => {
+    const seenQueries: string[] = [];
+    let rpcCalls = 0;
+    const model = new CrossTabFindModel({
+      debounceMs: 0,
+      resolveTargets: () => ({ targets: [target("a1")], disconnectedTabCount: 0 }),
+      async searchTab(_t, q, cursor) {
+        seenQueries.push(q);
+        rpcCalls += 1;
+        if (cursor === undefined) {
+          return payload("a1", [{ seq: 5, role: "assistant", count: 1, snippet: "hit" }], 5);
+        }
+        // Misbehaving daemon returns the exact same non-advancing cursor 5:
+        return payload("a1", [{ seq: 5, role: "assistant", count: 1, snippet: "dup" }], 5);
+      },
+    });
+
+    model.start("workspace", "q".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH + 200), true);
+    await expect.poll(() => model.getSnapshot().phase).toBe("ready");
+    expect(seenQueries[0]?.length).toBe(MAX_CHAT_SEARCH_QUERY_LENGTH);
+    expect(rpcCalls).toBe(2);
+    expect(model.getSnapshot().groups[0]?.matches).toHaveLength(2);
   });
 
   it("caps locations per tab and marks truncated", async () => {

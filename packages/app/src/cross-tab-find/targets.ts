@@ -9,6 +9,7 @@ import {
   type SheetTab,
   type WorkspaceLayout,
 } from "@/stores/workspace-layout-store";
+import { resolveWorkspaceMapKeyByIdentity } from "@/utils/workspace-identity";
 import {
   buildWorkspaceTabPersistenceKey,
   parseWorkspaceTabPersistenceKey,
@@ -38,6 +39,8 @@ export interface CrossTabSessionSnapshot {
   workspaces?: Map<string, WorkspaceDescriptor>;
   agents?: Map<string, Agent>;
   agentDetails?: Map<string, Agent>;
+  hasHydratedWorkspaces?: boolean;
+  hasHydratedAgents?: boolean;
 }
 
 export interface ResolveCrossTabTargetsInput {
@@ -57,6 +60,25 @@ function getFocusedTabId(layout: WorkspaceLayout | undefined): string | null {
   return focused?.focusedTabId ?? null;
 }
 
+/**
+ * When compact sheets are open over a workspace, pane focus is suspended underneath and only
+ * the topmost sheet (`sheets.at(-1)`) is interactive. Never fall back to a covered pane tab.
+ */
+function getEffectiveFocusedTab(
+  workspaceKey: string,
+  layoutByWorkspace: Record<string, WorkspaceLayout>,
+  sheetsByWorkspace: Record<string, readonly SheetTab[]>,
+): WorkspaceTab | null {
+  const sheets = sheetsByWorkspace[workspaceKey];
+  if (sheets && sheets.length > 0) {
+    return sheets[sheets.length - 1]?.tab ?? null;
+  }
+  const layout = layoutByWorkspace[workspaceKey];
+  const focusedTabId = getFocusedTabId(layout);
+  if (!focusedTabId || !layout) return null;
+  return collectAllTabs(layout.root).find((candidate) => candidate.tabId === focusedTabId) ?? null;
+}
+
 function collectWorkspaceTabsInOrder(
   workspaceKey: string,
   layoutByWorkspace: Record<string, WorkspaceLayout>,
@@ -66,6 +88,43 @@ function collectWorkspaceTabsInOrder(
   const paneTabs = layout ? collectAllTabs(layout.root) : [];
   const sheetTabs = (sheetsByWorkspace[workspaceKey] ?? []).map((sheet) => sheet.tab);
   return [...paneTabs, ...sheetTabs];
+}
+
+function lookupSessionWorkspace(
+  session: CrossTabSessionSnapshot | undefined,
+  workspaceId: string,
+): WorkspaceDescriptor | undefined {
+  const key = resolveWorkspaceMapKeyByIdentity({
+    workspaces: session?.workspaces,
+    workspaceId,
+  });
+  return key ? session?.workspaces?.get(key) : undefined;
+}
+
+function isWorkspaceSearchable(
+  session: CrossTabSessionSnapshot | undefined,
+  workspace: WorkspaceDescriptor | undefined,
+  isCurrentWorkspace: boolean,
+  requireSession: boolean,
+): boolean {
+  if (workspace?.archivingAt) return false;
+  if (workspace) return true;
+  if (!session) return !requireSession;
+  const workspacesHydrated = session.hasHydratedWorkspaces ?? session.workspaces !== undefined;
+  return isCurrentWorkspace && !workspacesHydrated;
+}
+
+function isAgentSearchable(
+  session: CrossTabSessionSnapshot | undefined,
+  agent: Agent | undefined,
+  isCurrentWorkspace: boolean,
+  requireSession: boolean,
+): boolean {
+  if (agent?.archivedAt != null) return false;
+  if (agent) return true;
+  if (!session) return !requireSession;
+  const agentsHydrated = session.hasHydratedAgents ?? session.agents !== undefined;
+  return isCurrentWorkspace && !agentsHydrated;
 }
 
 function workspaceDisplayName(
@@ -91,21 +150,19 @@ export function resolveActiveAgentTabTarget(
   if (!input.currentSelection) return null;
   const workspaceKey = buildWorkspaceTabPersistenceKey(input.currentSelection);
   if (!workspaceKey) return null;
-  const layout = input.layoutByWorkspace[workspaceKey];
-  const focusedTabId = getFocusedTabId(layout);
-  if (!focusedTabId) return null;
-  const tabs = collectWorkspaceTabsInOrder(
+  const tab = getEffectiveFocusedTab(
     workspaceKey,
     input.layoutByWorkspace,
     input.sheetsByWorkspace,
   );
-  const tab = tabs.find((candidate) => candidate.tabId === focusedTabId);
   if (!tab || tab.target.kind !== "agent") return null;
   const { serverId, workspaceId } = input.currentSelection;
   const session = input.sessions[serverId];
-  const workspace = session?.workspaces?.get(workspaceId);
+  const workspace = lookupSessionWorkspace(session, workspaceId);
+  if (!isWorkspaceSearchable(session, workspace, true, true)) return null;
   const agent =
     session?.agents?.get(tab.target.agentId) ?? session?.agentDetails?.get(tab.target.agentId);
+  if (!isAgentSearchable(session, agent, true, true)) return null;
   return {
     key: `${serverId}:${tab.target.agentId}`,
     serverId,
@@ -174,6 +231,24 @@ function upsertCrossTabTarget(
   }
 }
 
+function collectDisconnectedAgentKeys(
+  disconnectedKeys: Set<string>,
+  serverId: string,
+  workspaceId: string,
+  isCurrentWorkspace: boolean,
+  session: CrossTabSessionSnapshot | undefined,
+  agentTabs: ReadonlyArray<WorkspaceTab & { target: { kind: "agent"; agentId: string } }>,
+): void {
+  const workspace = lookupSessionWorkspace(session, workspaceId);
+  if (!isWorkspaceSearchable(session, workspace, isCurrentWorkspace, false)) return;
+  for (const tab of agentTabs) {
+    const agentId = tab.target.agentId;
+    const agent = session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId);
+    if (!isAgentSearchable(session, agent, isCurrentWorkspace, false)) continue;
+    disconnectedKeys.add(`${serverId}:${agentId}`);
+  }
+}
+
 export function resolveCrossTabTargets(
   input: ResolveCrossTabTargetsInput,
 ): ResolvedCrossTabTargets {
@@ -181,11 +256,12 @@ export function resolveCrossTabTargets(
     ? buildWorkspaceTabPersistenceKey(input.currentSelection)
     : null;
   const currentFocusedTabId = currentWorkspaceKey
-    ? getFocusedTabId(input.layoutByWorkspace[currentWorkspaceKey])
+    ? (getEffectiveFocusedTab(currentWorkspaceKey, input.layoutByWorkspace, input.sheetsByWorkspace)
+        ?.tabId ?? null)
     : null;
   const workspaceKeys = collectOrderedWorkspaceKeys(input, currentWorkspaceKey);
   const byKey = new Map<string, CrossTabSearchTarget>();
-  let disconnectedTabCount = 0;
+  const disconnectedKeys = new Set<string>();
 
   for (const workspaceKey of workspaceKeys) {
     const parsed = parseWorkspaceTabPersistenceKey(workspaceKey);
@@ -201,19 +277,31 @@ export function resolveCrossTabTargets(
     );
     if (agentTabs.length === 0) continue;
 
+    const session = input.sessions[serverId];
+    const isCurrentWorkspace = workspaceKey === currentWorkspaceKey;
+
     if (!input.isServerConnected(serverId)) {
-      disconnectedTabCount += agentTabs.length;
+      collectDisconnectedAgentKeys(
+        disconnectedKeys,
+        serverId,
+        workspaceId,
+        isCurrentWorkspace,
+        session,
+        agentTabs,
+      );
       continue;
     }
 
-    const session = input.sessions[serverId];
-    const workspaceName = workspaceDisplayName(workspaceId, session?.workspaces?.get(workspaceId));
+    const workspace = lookupSessionWorkspace(session, workspaceId);
+    if (!isWorkspaceSearchable(session, workspace, isCurrentWorkspace, true)) continue;
+
+    const workspaceName = workspaceDisplayName(workspaceId, workspace);
     const serverLabel = input.hostLabels[serverId]?.trim() || serverId;
-    const isCurrentWorkspace = workspaceKey === currentWorkspaceKey;
 
     for (const tab of agentTabs) {
       const agentId = tab.target.agentId;
       const agent = session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId);
+      if (!isAgentSearchable(session, agent, isCurrentWorkspace, true)) continue;
       upsertCrossTabTarget(byKey, {
         key: `${serverId}:${agentId}`,
         serverId,
@@ -232,7 +320,7 @@ export function resolveCrossTabTargets(
 
   return {
     targets: Array.from(byKey.values()).sort(compareCrossTabTargets),
-    disconnectedTabCount,
+    disconnectedTabCount: disconnectedKeys.size,
   };
 }
 

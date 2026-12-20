@@ -1,3 +1,4 @@
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import {
   memo,
   useCallback,
@@ -22,17 +23,22 @@ import type { EditingTextInputHandle } from "@/components/ui/text-input";
 import { useOverlayRegistration, type KeyboardInputEvent } from "@/keyboard";
 import { OverlayLayerProvider, useGlobalOverlayLayer } from "@/lib/overlay-root";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
-import { useCrossTabFindStore, type CrossTabFindScope } from "@/stores/cross-tab-find-store";
+import {
+  clampChatSearchQuery,
+  useCrossTabFindStore,
+  type CrossTabFindScope,
+} from "@/stores/cross-tab-find-store";
 import { useSessionStore } from "@/stores/session-store";
-import { navigateToAgent } from "@/utils/navigate-to-agent";
-import { revealWorkspaceTab } from "@/workspace-tabs/navigation";
 import {
   CrossTabFindModel,
+  extractFallbackSnippet,
   findHighlightSegments,
+  SNIPPET_FALLBACK_MAX_CHARS,
   type CrossTabFindSnapshot,
   type CrossTabMatchItem,
   type CrossTabTabResultGroup,
 } from "./model";
+import { openSelectedMatch, revealAgentTargetTab } from "./navigation";
 import {
   collectLiveCrossTabTargets,
   getLiveActiveAgentTabTarget,
@@ -43,7 +49,6 @@ type CrossTabScopeOption = "this" | CrossTabFindScope;
 
 const CROSS_TAB_FIND_SCOPE = "paseo/cross-tab-find";
 const OVERLAY_KEYS = ["Escape", "Enter", "ArrowUp", "ArrowDown"] as const;
-const SNIPPET_FALLBACK_MAX_CHARS = 160;
 const SELECTED_STATE = { selected: true } as const;
 const UNSELECTED_STATE = { selected: false } as const;
 
@@ -53,6 +58,7 @@ function readFallbackSnippet(
   target: CrossTabSearchTarget,
   seq: number,
   role: "user" | "assistant",
+  query: string,
 ): string | null {
   const session = useSessionStore.getState().sessions[target.serverId];
   if (!session) return null;
@@ -64,10 +70,7 @@ function readFallbackSnippet(
   for (const item of items) {
     if (item.timelineCursor?.seq !== seq) continue;
     if (item.kind !== expectedKind) continue;
-    const collapsed = item.text.replace(/\s+/g, " ").trim();
-    if (!collapsed) return null;
-    if (collapsed.length <= SNIPPET_FALLBACK_MAX_CHARS) return collapsed;
-    return `${collapsed.slice(0, SNIPPET_FALLBACK_MAX_CHARS - 1).trimEnd()}…`;
+    return extractFallbackSnippet(item.text, query, SNIPPET_FALLBACK_MAX_CHARS);
   }
   return null;
 }
@@ -79,26 +82,6 @@ function shouldYieldEnterToFocusedControl(): boolean {
   if (activeEl.hasAttribute("data-cross-tab-match-index")) return false;
   const role = activeEl.getAttribute("role");
   return role === "button" || role === "tab" || activeEl.tagName === "BUTTON";
-}
-
-function openSelectedMatch(target: CrossTabSearchTarget, match: CrossTabMatchItem): void {
-  const currentQuery = useCrossTabFindStore.getState().query;
-  useCrossTabFindStore.getState().requestJump({
-    serverId: target.serverId,
-    agentId: target.agentId,
-    query: currentQuery,
-    seq: match.seq,
-  });
-  if (target.isCurrentWorkspace) {
-    revealWorkspaceTab(target.workspaceKey, target.tabId);
-    return;
-  }
-  revealWorkspaceTab(target.workspaceKey, target.tabId, { overlays: "keep" });
-  navigateToAgent({
-    serverId: target.serverId,
-    agentId: target.agentId,
-    workspaceId: target.workspaceId,
-  });
 }
 
 function HighlightedSnippet({ text, query }: { text: string; query: string }) {
@@ -317,6 +300,7 @@ function CrossTabFindHeader({
             placeholder={t("crossTabFind.placeholder")}
             accessibilityLabel={t("crossTabFind.title")}
             clearAccessibilityLabel={t("crossTabFind.clear")}
+            maxLength={MAX_CHAT_SEARCH_QUERY_LENGTH}
             fullWidth
             autoFocus
             clearOnEscape={false}
@@ -392,7 +376,6 @@ function CrossTabFindStatusBar({ snapshot, trimmedQuery, onRetry }: StatusBarPro
 
 interface ResultsProps {
   snapshot: CrossTabFindSnapshot;
-  scope: CrossTabFindScope;
   trimmedQuery: string;
   showHostBadge: boolean;
   onSwitchToAll: () => void;
@@ -402,7 +385,6 @@ interface ResultsProps {
 
 function CrossTabFindResults({
   snapshot,
-  scope,
   trimmedQuery,
   showHostBadge,
   onSwitchToAll,
@@ -411,7 +393,10 @@ function CrossTabFindResults({
 }: ResultsProps) {
   const { t } = useTranslation();
 
-  if (scope === "workspace" && snapshot.totalTabs === 0) {
+  if (!snapshot.resolved) {
+    return null;
+  }
+  if (snapshot.scope === "workspace" && snapshot.totalTabs === 0) {
     return (
       <View style={styles.emptyState}>
         <Text style={styles.emptyText}>{t("crossTabFind.noWorkspacePrompt")}</Text>
@@ -452,7 +437,7 @@ function CrossTabFindResults({
             key={group.target.key}
             group={group}
             baseIndex={baseIndex}
-            scope={scope}
+            scope={snapshot.scope}
             showHostBadge={showHostBadge}
             query={trimmedQuery}
             activeFlatIndex={snapshot.activeFlatIndex}
@@ -475,7 +460,7 @@ export function CrossTabFindHost() {
   const setQuery = useCrossTabFindStore((state) => state.setQuery);
   const modalLayer = useGlobalOverlayLayer("modal", open);
   const inputRef = useRef<EditingTextInputHandle>(null);
-  const lastTypedQueryRef = useRef<string | null>(null);
+  const lastStartedRef = useRef<{ scope: CrossTabFindScope; query: string } | null>(null);
 
   const model = useMemo(
     () =>
@@ -499,18 +484,19 @@ export function CrossTabFindHost() {
 
   useEffect(() => {
     if (!open) {
-      model.cancel();
-      lastTypedQueryRef.current = null;
+      lastStartedRef.current = null;
+      model.reset();
       return;
     }
-    if (lastTypedQueryRef.current === query) {
-      lastTypedQueryRef.current = null;
+    if (lastStartedRef.current?.scope === scope && lastStartedRef.current.query === query) {
+      lastStartedRef.current = null;
       return;
     }
+    lastStartedRef.current = null;
     model.start(scope, query, true);
   }, [open, scope, query, model]);
 
-  useEffect(() => () => model.cancel(), [model]);
+  useEffect(() => () => model.reset(), [model]);
 
   useEffect(() => {
     if (!open || typeof document === "undefined") return;
@@ -531,22 +517,26 @@ export function CrossTabFindHost() {
 
   const activeTabTarget = useMemo(() => (open ? getLiveActiveAgentTabTarget() : null), [open]);
   const showHostBadge = useMemo(
-    () => open && scope === "all" && getHostRuntimeStore().getHosts().length > 1,
-    [open, scope],
+    () => open && snapshot.scope === "all" && getHostRuntimeStore().getHosts().length > 1,
+    [open, snapshot.scope],
   );
 
   const handleClose = useCallback(() => {
-    model.cancel();
+    lastStartedRef.current = null;
+    model.reset();
     closeFind();
   }, [closeFind, model]);
 
   const handleQueryChange = useCallback(
     (next: string) => {
-      lastTypedQueryRef.current = next;
-      setQuery(next);
-      model.start(scope, next, false);
+      const clamped = clampChatSearchQuery(next);
+      if (clamped !== query) {
+        lastStartedRef.current = { scope, query: clamped };
+      }
+      setQuery(clamped);
+      model.start(scope, clamped, false);
     },
-    [model, scope, setQuery],
+    [model, query, scope, setQuery],
   );
 
   const handleSwitchToThisTab = useCallback(() => {
@@ -558,7 +548,7 @@ export function CrossTabFindHost() {
       seq: null,
     });
     handleClose();
-    revealWorkspaceTab(activeTabTarget.workspaceKey, activeTabTarget.tabId);
+    revealAgentTargetTab(activeTabTarget, "follow");
   }, [activeTabTarget, handleClose]);
 
   const handleScopeChange = useCallback(
@@ -568,12 +558,13 @@ export function CrossTabFindHost() {
         return;
       }
       if (nextScope !== scope) {
-        lastTypedQueryRef.current = null;
+        lastStartedRef.current = { scope: nextScope, query };
         setScope(nextScope);
+        model.start(nextScope, query, true);
       }
       inputRef.current?.focus();
     },
-    [handleSwitchToThisTab, scope, setScope],
+    [handleSwitchToThisTab, model, query, scope, setScope],
   );
 
   const handleSwitchToAll = useCallback(() => handleScopeChange("all"), [handleScopeChange]);
@@ -617,7 +608,7 @@ export function CrossTabFindHost() {
   });
 
   if (!open) return null;
-  const trimmedQuery = query.trim();
+  const snapshotTrimmedQuery = snapshot.query.trim();
 
   return (
     <OverlayLayerProvider layer={modalLayer}>
@@ -649,14 +640,13 @@ export function CrossTabFindHost() {
               />
               <CrossTabFindStatusBar
                 snapshot={snapshot}
-                trimmedQuery={trimmedQuery}
+                trimmedQuery={snapshotTrimmedQuery}
                 onRetry={model.retry}
               />
               <ScrollView style={styles.results} contentContainerStyle={styles.resultsContent}>
                 <CrossTabFindResults
                   snapshot={snapshot}
-                  scope={scope}
-                  trimmedQuery={trimmedQuery}
+                  trimmedQuery={snapshotTrimmedQuery}
                   showHostBadge={showHostBadge}
                   onSwitchToAll={handleSwitchToAll}
                   onOpenMatch={handleOpenMatch}

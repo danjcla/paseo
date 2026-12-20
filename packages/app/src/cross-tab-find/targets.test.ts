@@ -156,12 +156,92 @@ describe("resolveCrossTabTargets", () => {
 
     expect(result.disconnectedTabCount).toBe(2);
     expect(result.targets.map((t) => `${t.serverId}:${t.agentId}`)).toEqual([
-      "srv-1:a1",
       "srv-1:a5",
+      "srv-1:a1",
       "srv-2:a2",
     ]);
-    expect(result.targets[0]?.isCurrentTab).toBe(true);
+    expect(result.targets[0]).toMatchObject({
+      agentId: "a5",
+      tabId: "sheet-2",
+      isCurrentTab: true,
+    });
+    expect(result.targets[1]?.isCurrentTab).toBe(false);
     expect(result.targets[2]?.serverLabel).toBe("VPS");
+  });
+
+  it("excludes persisted tabs from archived or deleted workspaces and archived or deleted agents", () => {
+    const layoutByWorkspace = {
+      "srv-1:ws-active": makeLayout("p1", [
+        {
+          id: "p1",
+          focusedTabId: "t1",
+          tabs: [
+            { tabId: "t1", agentId: "a-live" },
+            { tabId: "t2", agentId: "a-archived" },
+            { tabId: "t3", agentId: "a-deleted" },
+          ],
+        },
+      ]),
+      "srv-1:ws-archived": makeLayout("p2", [
+        { id: "p2", focusedTabId: "t4", tabs: [{ tabId: "t4", agentId: "a-live" }] },
+      ]),
+      "srv-1:ws-archiving": makeLayout("p3", [
+        { id: "p3", focusedTabId: "t5", tabs: [{ tabId: "t5", agentId: "a-archiving-ws" }] },
+      ]),
+      "srv-offline:ws-active-offline": makeLayout("p4", [
+        {
+          id: "p4",
+          focusedTabId: "t6",
+          tabs: [
+            { tabId: "t6", agentId: "a-off-1" },
+            { tabId: "t7", agentId: "a-off-1" },
+          ],
+        },
+      ]),
+      "srv-offline:ws-archived-offline": makeLayout("p5", [
+        { id: "p5", focusedTabId: "t8", tabs: [{ tabId: "t8", agentId: "a-off-ghost" }] },
+      ]),
+    };
+
+    const archivedAgent = {
+      ...makeAgent("a-archived", "Archived Agent"),
+      archivedAt: new Date("2026-12-01T00:00:00Z"),
+    } as Agent;
+    const archivingWorkspace = {
+      ...makeWorkspace("ws-archiving", "Closing"),
+      archivingAt: "2026-12-19T00:00:00Z",
+    } as WorkspaceDescriptor;
+
+    const result = resolveCrossTabTargets({
+      scope: "all",
+      currentSelection: { serverId: "srv-1", workspaceId: "ws-active" },
+      layoutByWorkspace,
+      sheetsByWorkspace: {},
+      sessions: {
+        "srv-1": {
+          workspaces: new Map([
+            ["ws-active", makeWorkspace("ws-active", "Active")],
+            ["ws-archiving", archivingWorkspace],
+          ]),
+          agents: new Map([
+            ["a-live", makeAgent("a-live", "Live")],
+            ["a-archived", archivedAgent],
+            ["a-archiving-ws", makeAgent("a-archiving-ws", "In Archiving")],
+          ]),
+        },
+        "srv-offline": {
+          workspaces: new Map([
+            ["ws-active-offline", makeWorkspace("ws-active-offline", "Offline Active")],
+          ]),
+          agents: new Map([["a-off-1", makeAgent("a-off-1", "Offline Live")]]),
+        },
+      },
+      hostLabels: { "srv-1": "Mac", "srv-offline": "Laptop" },
+      isServerConnected: (serverId) => serverId !== "srv-offline",
+    });
+
+    expect(result.targets.map((t) => `${t.serverId}:${t.agentId}`)).toEqual(["srv-1:a-live"]);
+    expect(result.disconnectedTabCount).toBe(1);
   });
 
   it("returns empty targets for workspace scope when no workspace is focused", () => {
@@ -205,5 +285,72 @@ describe("resolveCrossTabTargets", () => {
       agentTitle: "Lead",
       isCurrentTab: true,
     });
+  });
+
+  it("honors the topmost compact SheetTab over covered panes and returns null when a non-agent sheet covers the workspace", () => {
+    const baseInput = {
+      currentSelection: { serverId: "srv-1", workspaceId: "ws-a" },
+      layoutByWorkspace: {
+        "srv-1:ws-a": makeLayout("p1", [
+          { id: "p1", focusedTabId: "t-files", tabs: [{ tabId: "t-files", kind: "files" }] },
+        ]),
+      },
+      sessions: {
+        "srv-1": {
+          workspaces: new Map([["ws-a", makeWorkspace("ws-a", "Alpha")]]),
+          agents: new Map([
+            ["a1", makeAgent("a1", "Pane Agent")],
+            ["a-sheet", makeAgent("a-sheet", "Sheet Subagent")],
+          ]),
+        },
+      },
+      hostLabels: { "srv-1": "Mac" },
+      isServerConnected: () => true,
+    };
+
+    const withAgentSheet = resolveActiveAgentTabTarget({
+      ...baseInput,
+      sheetsByWorkspace: {
+        "srv-1:ws-a": [
+          {
+            tab: {
+              tabId: "sheet-agent",
+              createdAt: 1,
+              target: { kind: "agent", agentId: "a-sheet" },
+            },
+            policy: {} as SheetTab["policy"],
+            parentTabId: null,
+          },
+        ],
+      },
+    });
+    expect(withAgentSheet).toMatchObject({
+      agentId: "a-sheet",
+      tabId: "sheet-agent",
+      isCurrentTab: true,
+    });
+
+    const withCoveringFileSheet = resolveActiveAgentTabTarget({
+      ...baseInput,
+      layoutByWorkspace: {
+        "srv-1:ws-a": makeLayout("p1", [
+          { id: "p1", focusedTabId: "t1", tabs: [{ tabId: "t1", agentId: "a1" }] },
+        ]),
+      },
+      sheetsByWorkspace: {
+        "srv-1:ws-a": [
+          {
+            tab: {
+              tabId: "sheet-file",
+              createdAt: 2,
+              target: { kind: "file", path: "README.md" },
+            },
+            policy: {} as SheetTab["policy"],
+            parentTabId: null,
+          },
+        ],
+      },
+    });
+    expect(withCoveringFileSheet).toBeNull();
   });
 });

@@ -124,3 +124,39 @@ it("returns plain-text snippets stripped of Markdown syntax from the first match
     },
   ]);
 });
+
+it("clamps oversized multi-thousand-token queries without throwing RegExp stack overflow", async () => {
+  const hugeQuery = Array.from({ length: 5000 }, () => "a").join(" ");
+  const result = await searchTimeline({
+    rows: rows([{ type: "user_message", text: Array.from({ length: 80 }, () => "a").join(" ") }]),
+    query: hugeQuery,
+  });
+  expect(result.locations).toHaveLength(1);
+});
+
+it("preserves full matched tokens longer than 110 chars inside snippets so client highlighting succeeds", async () => {
+  const longToken = `packages/server/src/very/deep/nested/module/${"x".repeat(95)}.ts`;
+  expect(longToken.length).toBeGreaterThan(130);
+  const result = await searchTimeline({
+    rows: rows([
+      {
+        type: "assistant_message",
+        text: `${"prefix ".repeat(15)}inspect \`${longToken}\` ${"suffix ".repeat(15)}`,
+      },
+    ]),
+    query: longToken,
+  });
+  expect(result.locations).toHaveLength(1);
+  expect(result.locations[0]?.snippet).toContain(longToken);
+});
+
+it("returns empty immediately when signal is already aborted", async () => {
+  const abort = new AbortController();
+  abort.abort();
+  const result = await searchTimeline({
+    rows: rows([{ type: "user_message", text: "needle" }]),
+    query: "needle",
+    signal: abort.signal,
+  });
+  expect(result).toEqual({ locations: [], nextCursor: null });
+});

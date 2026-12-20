@@ -1,4 +1,5 @@
 import type { AgentTimelineSearchPayload } from "@getpaseo/client/internal/daemon-client";
+import { clampChatSearchQuery } from "@/stores/cross-tab-find-store";
 import type { StreamItem } from "@/types/stream";
 
 /**
@@ -115,6 +116,8 @@ export class ChatFindModel {
   };
   readonly setQuery = (query: string) => {
     this.cancel();
+    const bounded = clampChatSearchQuery(query);
+    const trimmed = clampChatSearchQuery(bounded.trim());
     this.locations = [];
     this.resultEpoch = null;
     this.searchedRewindSeq = undefined;
@@ -122,14 +125,14 @@ export class ChatFindModel {
     this.current = -1;
     this.inMessage = { occurrence: 0, count: 0 };
     this.publish({
-      query,
-      phase: query.trim() ? "searching" : "idle",
+      query: bounded,
+      phase: trimmed ? "searching" : "idle",
       selectedItemId: null,
       occurrence: 0,
       count: 0,
       failure: null,
     });
-    if (!query.trim()) return;
+    if (!trimmed) return;
     const signal = this.abort.signal;
     this.timer = setTimeout(() => {
       void this.search(signal);
@@ -137,16 +140,17 @@ export class ChatFindModel {
   };
   readonly openAndJumpToSeq = (query: string, targetSeq: number | null) => {
     this.cancel();
+    const bounded = clampChatSearchQuery(query);
+    const trimmed = clampChatSearchQuery(bounded.trim());
     this.locations = [];
     this.resultEpoch = null;
     this.searchedRewindSeq = undefined;
     this.resolved.clear();
     this.current = -1;
     this.inMessage = { occurrence: 0, count: 0 };
-    const trimmed = query.trim();
     this.publish({
       open: true,
-      query,
+      query: bounded,
       phase: trimmed ? "searching" : "idle",
       selectedItemId: null,
       occurrence: 0,
@@ -172,10 +176,12 @@ export class ChatFindModel {
   }
   private async search(signal: AbortSignal, preferredSeq?: number) {
     this.searchedRewindSeq = this.rewindSeq;
+    const wireQuery = clampChatSearchQuery(this.state.query.trim());
+    if (!wireQuery) return;
     try {
       let cursor: number | undefined;
       do {
-        const result = await tagged("connection", this.operations.search(this.state.query, cursor));
+        const result = await tagged("connection", this.operations.search(wireQuery, cursor));
         if (signal.aborted) return;
         const historyChanged = this.epoch !== null && result.epoch !== this.epoch;
         const searchChanged = this.resultEpoch !== null && result.epoch !== this.resultEpoch;
@@ -189,7 +195,11 @@ export class ChatFindModel {
             count: location.count ?? 1,
           })),
         );
-        cursor = result.nextCursor ?? undefined;
+        const advances =
+          result.nextCursor !== null &&
+          result.locations.length > 0 &&
+          (cursor === undefined || result.nextCursor > cursor);
+        cursor = advances && result.nextCursor !== null ? result.nextCursor : undefined;
       } while (cursor !== undefined);
       let startIndex = 0;
       if (preferredSeq !== undefined && this.locations.length > 0) {

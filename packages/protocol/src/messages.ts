@@ -2442,11 +2442,14 @@ export const FetchAgentTimelineRequestMessageSchema = z.object({
   mergeWindow: z.boolean().optional(),
 });
 
+export const MAX_CHAT_SEARCH_QUERY_LENGTH = 512;
+export const MAX_CHAT_SEARCH_QUERY_TOKENS = 64;
+
 export const AgentTimelineSearchRequestMessageSchema = z.object({
   type: z.literal("agent.timeline.search.request"),
   agentId: z.string(),
   requestId: z.string(),
-  query: z.string(),
+  query: z.string().trim().min(1).max(MAX_CHAT_SEARCH_QUERY_LENGTH),
   cursor: z.number().int().nonnegative().optional(),
 });
 

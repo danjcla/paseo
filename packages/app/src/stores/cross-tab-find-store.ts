@@ -1,3 +1,4 @@
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import { create } from "zustand";
 
 export type CrossTabFindScope = "workspace" | "all";
@@ -12,6 +13,28 @@ export interface PendingChatFindJump {
 }
 
 export const PENDING_CHAT_FIND_JUMP_TTL_MS = 15_000;
+
+export function clipWithoutSplittingSurrogate(text: string, start: number, end: number): string {
+  let safeStart = start;
+  let safeEnd = end;
+  if (safeStart > 0 && safeStart < text.length) {
+    const code = text.charCodeAt(safeStart);
+    if (code >= 0xdc00 && code <= 0xdfff) safeStart += 1;
+  }
+  if (safeEnd > safeStart && safeEnd < text.length) {
+    const code = text.charCodeAt(safeEnd - 1);
+    if (code >= 0xd800 && code <= 0xdbff) safeEnd -= 1;
+  }
+  return text.slice(safeStart, safeEnd);
+}
+
+export function clampChatSearchQuery(
+  query: string,
+  maxLength = MAX_CHAT_SEARCH_QUERY_LENGTH,
+): string {
+  if (query.length <= maxLength) return query;
+  return clipWithoutSplittingSurrogate(query, 0, maxLength);
+}
 
 interface CrossTabFindState {
   open: boolean;
@@ -37,19 +60,20 @@ export const useCrossTabFindStore = create<CrossTabFindState>((set, get) => ({
     set((state) => ({
       open: true,
       scope: options?.scope ?? state.scope,
-      query: options?.query !== undefined ? options.query : state.query,
+      query: options?.query !== undefined ? clampChatSearchQuery(options.query) : state.query,
     })),
 
   closeFind: () => set({ open: false }),
 
   setScope: (scope) => set({ scope }),
 
-  setQuery: (query) => set({ query }),
+  setQuery: (query) => set({ query: clampChatSearchQuery(query) }),
 
   requestJump: (jump, now = Date.now()) =>
     set({
       pendingJump: {
         ...jump,
+        query: clampChatSearchQuery(jump.query),
         requestedAt: now,
       },
     }),

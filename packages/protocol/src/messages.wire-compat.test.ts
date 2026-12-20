@@ -13,7 +13,9 @@ import {
   WorkspaceSetupSnapshotSchema,
   WorkspaceSetupProgressMessageSchema,
   AgentTimelineEntryPayloadSchema,
+  AgentTimelineSearchRequestMessageSchema,
   AgentTimelineSearchResponseMessageSchema,
+  MAX_CHAT_SEARCH_QUERY_LENGTH,
   CheckoutStatusResponseSchema,
   BranchSuggestionsRequestSchema,
   WorkspaceBaseBranchSetRequestSchema,
@@ -992,5 +994,34 @@ describe("daemon tools config wire compatibility", () => {
     expect(
       AgentTimelineSearchResponseMessageSchema.parse(withSnippet).payload.locations[0]?.snippet,
     ).toBe("…match preview…");
+  });
+
+  test("timeline search requests enforce trimmed non-empty bounded queries", () => {
+    expect(
+      AgentTimelineSearchRequestMessageSchema.parse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-1",
+        query: `  ${"a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH)}  `,
+      }).query,
+    ).toBe("a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH));
+
+    expect(
+      AgentTimelineSearchRequestMessageSchema.safeParse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-empty",
+        query: "   ",
+      }).success,
+    ).toBe(false);
+
+    expect(
+      AgentTimelineSearchRequestMessageSchema.safeParse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-too-long",
+        query: "a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH + 1),
+      }).success,
+    ).toBe(false);
   });
 });

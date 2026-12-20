@@ -139,9 +139,10 @@ export function ChatFind({
       if (nextScope === "this") return;
       const currentQuery = model.getSnapshot().query;
       model.close();
+      viewportRef.current?.focus?.();
       useCrossTabFindStore.getState().openFind({ scope: nextScope, query: currentQuery });
     },
-    [model],
+    [model, viewportRef],
   );
   const scopeOptions = useMemo<SegmentedControlOption<ChatFindScopeOption>[]>(
     () => [
