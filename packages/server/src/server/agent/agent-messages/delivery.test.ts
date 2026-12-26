@@ -4690,6 +4690,66 @@ test("out-of-band command stays queued and retryable when store.markDispatching 
   await delivery.close();
 });
 
+test("an expired promotion never changes queue urgency after the dispatch lane reopens", async () => {
+  const clock = createClock();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const reserved = Promise.withResolvers<void>();
+  const sent: string[][] = [];
+  let waitForReservation = false;
+  const delivery = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    schedule: (delay, callback) => {
+      const cancel = clock.schedule(delay, callback);
+      if (waitForReservation) reserved.resolve();
+      return cancel;
+    },
+    isRunning: () => true,
+    dispatch: async (request) => {
+      sent.push([...request.messageIds]);
+      entered.resolve();
+      await release.promise;
+      return "turn_started";
+    },
+    onError: (error) => {
+      throw error;
+    },
+  });
+  try {
+    const first = await delivery.enqueue({
+      recipientId: "agent",
+      messageId: "m-1",
+      text: "Start first",
+      activeTurnBehavior: "interrupt",
+    });
+    await entered.promise;
+    await delivery.enqueue({
+      recipientId: "agent",
+      messageId: "m-2",
+      text: "Stay in the queue",
+      activeTurnBehavior: "queue",
+    });
+    waitForReservation = true;
+    const waiting = delivery.promote("agent", "m-2", "interrupt");
+    await reserved.promise;
+    clock.advance(2_000);
+    await expect(waiting).resolves.toEqual({ status: "already_dispatching" });
+    await expect(delivery.promote("agent", "m-2", "interrupt")).resolves.toEqual({
+      status: "already_dispatching",
+    });
+    release.resolve();
+    await first.dispatched;
+    await delivery.close();
+    expect(sent).toEqual([["m-1"]]);
+    expect(await delivery.list("agent")).toMatchObject({
+      items: [{ id: "m-2", state: "queued", urgency: null }],
+    });
+  } finally {
+    release.resolve();
+    await delivery.close();
+  }
+});
+
 test("promote resolves dispatched: [] and keeps the row queued and unheld when Stop or failed start interrupts before admission", async () => {
   // 1. Stop arrives before admission while a promoted dispatch is starting.
   const clock1 = createClock();
