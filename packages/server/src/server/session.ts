@@ -185,6 +185,7 @@ import type {
 import { createAgentCommand } from "./agent/create-agent/create.js";
 import { verifyOperatorCreateAttestation } from "./operator-create-provenance.js";
 import type { OperatorCreateOrigin } from "@getpaseo/protocol/messages";
+import type { JsonValue } from "@getpaseo/protocol/agent-types";
 import { normalizeSystemOrigin } from "@getpaseo/protocol/system-origin";
 import {
   inheritAgentBackground,
@@ -214,7 +215,23 @@ import {
   type ResolvedAgentPrompt,
   type WorkspaceNamingContext,
 } from "./agent/prompt-attachments.js";
-import type { StructuredGenerationDaemonConfig } from "./agent/structured-generation-providers.js";
+import {
+  resolveStructuredGenerationProviders,
+  type StructuredGenerationDaemonConfig,
+} from "./agent/structured-generation-providers.js";
+import {
+  StructuredAgentAbortedError,
+  StructuredAgentFallbackError,
+  StructuredAgentSchemaError,
+  StructuredAgentTimeoutError,
+  clampStructuredGenerationTimeoutMs,
+  generateStructuredAgentResponseWithFallbackResult,
+  prepareStructuredJsonSchemaValidator,
+  raceWithDeadlineAndSignal,
+  type JsonSchema,
+  type StructuredGenerationAttempt,
+  type StructuredGenerationProvider,
+} from "./agent/agent-response-loop.js";
 import {
   getAgentStreamEventTurnId,
   type AgentPersistenceHandle,
@@ -3563,6 +3580,8 @@ export class Session {
         return this.handleFetchAgentTimelineRequest(msg, source);
       case "agent.timeline.append.request":
         return this.handleAgentTimelineAppendRequest(msg);
+      case "agent.generate_structured.request":
+        return this.handleAgentGenerateStructuredRequest(msg);
       case "agent.timeline.search.request":
         return this.handleAgentTimelineSearchRequest(msg, source);
       case "agent.timeline.list_prompts.request":
@@ -9766,6 +9785,192 @@ export class Session {
       type: "agent.timeline.append.response",
       payload: { requestId: msg.requestId, seq, epoch: this.wireEpoch(epoch, retirementCount) },
     });
+  }
+
+  private sanitizeStructuredGenerationAttempt(
+    attempt: StructuredGenerationAttempt,
+  ): StructuredGenerationAttempt {
+    let error: string | null = null;
+    if (attempt.error !== null) {
+      if (attempt.skipped) {
+        error = "deadline exceeded";
+      } else if (!attempt.available) {
+        error = "provider unavailable";
+      } else if (/timed?\s*out|deadline exceeded/i.test(attempt.error)) {
+        error = "timed out";
+      } else if (/did not match|invalid json|validation error/i.test(attempt.error)) {
+        error = "invalid structured output";
+      } else {
+        error = "provider failed";
+      }
+    }
+    return {
+      provider: attempt.provider,
+      model: attempt.model,
+      available: attempt.available,
+      error,
+      ...(attempt.skipped !== undefined ? { skipped: attempt.skipped } : {}),
+    };
+  }
+
+  private async resolveStructuredGenerationCandidates(
+    msg: Extract<SessionInboundMessage, { type: "agent.generate_structured.request" }>,
+    resolvedCwd: string,
+    deadline: number,
+    effectiveTimeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<StructuredGenerationProvider[]> {
+    const explicitProviders =
+      msg.providers && msg.providers.length > 0
+        ? await raceWithDeadlineAndSignal(
+            resolveStructuredGenerationProviders({
+              cwd: resolvedCwd,
+              providerSnapshotManager: this.providerSnapshotManager,
+              daemonConfig: { metadataGeneration: { providers: msg.providers } },
+            }),
+            deadline,
+            effectiveTimeoutMs,
+            signal,
+          )
+        : [];
+    const daemonProviders =
+      msg.fallbackToDaemonProviders === false || signal.aborted || deadline - performance.now() <= 0
+        ? []
+        : await raceWithDeadlineAndSignal(
+            resolveStructuredGenerationProviders({
+              cwd: resolvedCwd,
+              providerSnapshotManager: this.providerSnapshotManager,
+              daemonConfig: this.readStructuredGenerationDaemonConfig(),
+            }),
+            deadline,
+            effectiveTimeoutMs,
+            signal,
+          );
+    const seen = new Set<string>();
+    const providers: StructuredGenerationProvider[] = [];
+    for (const candidate of [...explicitProviders, ...daemonProviders]) {
+      const key = `${candidate.provider}\u0000${candidate.model ?? ""}\u0000${candidate.thinkingOptionId ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      providers.push(candidate);
+    }
+    return providers;
+  }
+
+  private formatStructuredGenerationError(error: unknown, effectiveTimeoutMs: number): string {
+    if (error instanceof StructuredAgentSchemaError) {
+      return error.message;
+    }
+    if (error instanceof StructuredAgentTimeoutError) {
+      return `Structured generation timed out after ${effectiveTimeoutMs}ms`;
+    }
+    if (error instanceof StructuredAgentFallbackError) {
+      return error.timedOut
+        ? `Structured generation timed out after ${effectiveTimeoutMs}ms`
+        : "Structured generation failed for all providers";
+    }
+    return "Structured generation failed";
+  }
+
+  // Trust boundary: requires full workspace.write / hub.execute authority
+  // (identical to create_agent_request). Suppresses Paseo/plugin tool and MCP
+  // injection and applies daemon toolPolicy deny-all, but does not enforce
+  // provider-native tool/sandbox disablement across third-party CLIs.
+  private async handleAgentGenerateStructuredRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.generate_structured.request" }>,
+  ): Promise<void> {
+    const signal = this.delivery.requestSignal;
+    if (signal.aborted) return;
+
+    const effectiveTimeoutMs = clampStructuredGenerationTimeoutMs(msg.timeoutMs);
+    const deadline = performance.now() + effectiveTimeoutMs;
+
+    try {
+      const preparedValidator = prepareStructuredJsonSchemaValidator(
+        msg.outputSchema as JsonSchema,
+      );
+      const resolvedCwd = resolve(msg.cwd);
+      const isDir = await raceWithDeadlineAndSignal(
+        this.filesystem.isDirectory(resolvedCwd),
+        deadline,
+        effectiveTimeoutMs,
+        signal,
+      );
+      if (!isDir) {
+        this.emit({
+          type: "agent.generate_structured.response",
+          payload: {
+            requestId: msg.requestId,
+            error: "Working directory does not exist or is not a directory",
+          },
+        });
+        return;
+      }
+
+      const providers = await this.resolveStructuredGenerationCandidates(
+        msg,
+        resolvedCwd,
+        deadline,
+        effectiveTimeoutMs,
+        signal,
+      );
+      const result = await generateStructuredAgentResponseWithFallbackResult({
+        manager: this.agentManager,
+        cwd: resolvedCwd,
+        prompt: msg.prompt,
+        schema: msg.outputSchema as JsonSchema,
+        preparedValidator,
+        providers,
+        schemaName: msg.schemaName ?? "StructuredResponse",
+        maxRetries: msg.maxRetries ?? 1,
+        timeoutMs: effectiveTimeoutMs,
+        deadlineMs: deadline,
+        signal,
+        persistSession: false,
+        agentConfigOverrides: {
+          internal: true,
+          title: msg.title ?? "Structured generation",
+          systemPrompt:
+            "You are a structured JSON generator. Do not call tools or modify files. Return only JSON matching the requested schema.",
+          toolPolicy: {
+            preapproved: [],
+            unmatched: "deny",
+            denyMessage: "Structured generation agents must not use tools.",
+          },
+        },
+        logger: this.sessionLogger,
+      });
+      if (signal.aborted) return;
+      this.emit({
+        type: "agent.generate_structured.response",
+        payload: {
+          requestId: msg.requestId,
+          data: result.data as JsonValue,
+          provider: result.provider,
+          model: result.model,
+          attempts: result.attempts.map((a) => this.sanitizeStructuredGenerationAttempt(a)),
+          error: null,
+        },
+      });
+    } catch (error) {
+      if (signal.aborted || error instanceof StructuredAgentAbortedError) return;
+      this.sessionLogger.warn(
+        { err: error, requestId: msg.requestId },
+        "Structured generation request failed",
+      );
+      this.emit({
+        type: "agent.generate_structured.response",
+        payload: {
+          requestId: msg.requestId,
+          ...(error instanceof StructuredAgentFallbackError
+            ? {
+                attempts: error.attempts.map((a) => this.sanitizeStructuredGenerationAttempt(a)),
+              }
+            : {}),
+          error: this.formatStructuredGenerationError(error, effectiveTimeoutMs),
+        },
+      });
+    }
   }
 
   private async handleAgentTimelineSearchRequest(

@@ -4,9 +4,17 @@ import {
   getStructuredAgentResponse,
   generateStructuredAgentResponse,
   generateStructuredAgentResponseWithFallback,
+  generateStructuredAgentResponseWithFallbackResult,
+  StructuredAgentAbortedError,
   StructuredAgentFallbackError,
   StructuredAgentResponseError,
+  StructuredAgentSchemaError,
   StructuredAgentTimeoutError,
+  CLEANUP_TIMEOUT_MS,
+  MAX_STRUCTURED_GENERATION_TIMEOUT_MS,
+  clampStructuredGenerationTimeoutMs,
+  prepareStructuredJsonSchemaValidator,
+  raceWithDeadlineAndSignal,
   type AgentCaller,
 } from "./agent-response-loop.js";
 import type { AgentManager } from "./agent-manager.js";
@@ -473,5 +481,381 @@ describe("generateStructuredAgentResponseWithFallback", () => {
         },
       }),
     ).rejects.toBeInstanceOf(StructuredAgentFallbackError);
+  });
+
+  it("returns winning provider, model, and prior attempts from generateStructuredAgentResponseWithFallbackResult", async () => {
+    const manager = createManager([
+      { provider: "claude", available: false, error: "expired" },
+      { provider: "codex", available: true, error: null },
+    ]);
+    const result = await generateStructuredAgentResponseWithFallbackResult({
+      manager,
+      cwd: "/tmp/project",
+      prompt: "Return JSON",
+      schema,
+      providers: [
+        { provider: "claude", model: "haiku" },
+        { provider: "codex", model: "gpt-6-luna" },
+      ],
+      runner: async () => ({ branchName: "feat/ok" }),
+    });
+    expect(result).toEqual({
+      data: { branchName: "feat/ok" },
+      provider: "codex",
+      model: "gpt-6-luna",
+      attempts: [{ provider: "claude", model: "haiku", available: false, error: "expired" }],
+    });
+  });
+
+  it("rejects $async, external $ref, over-deep, and oversized schemas before probing providers", async () => {
+    const manager = createManager([
+      { provider: "claude", available: true, error: null },
+      { provider: "codex", available: true, error: null },
+    ]);
+    const runner = vi.fn(async () => ({ ok: true }));
+
+    let deepSchema: Record<string, unknown> = { type: "string" };
+    for (let i = 0; i < 20; i += 1) {
+      deepSchema = { type: "object", properties: { child: deepSchema } };
+    }
+    const oversizedSchema = {
+      type: "object",
+      description: "x".repeat(70_000),
+    };
+
+    for (const badSchema of [
+      { $async: true, type: "object" },
+      { $ref: "https://example.com/schema.json" },
+      { $dynamicRef: "#node" },
+      deepSchema,
+      oversizedSchema,
+    ]) {
+      await expect(
+        generateStructuredAgentResponseWithFallbackResult({
+          manager,
+          cwd: "/tmp/project",
+          prompt: "Return JSON",
+          schema: badSchema,
+          providers: [{ provider: "claude" }, { provider: "codex" }],
+          runner,
+        }),
+      ).rejects.toBeInstanceOf(StructuredAgentSchemaError);
+    }
+
+    expect(manager.checkedProviders).toEqual([]);
+    expect(runner).not.toHaveBeenCalled();
+  });
+
+  it("aborts during availability probing and skips remaining fallbacks", async () => {
+    const delayedAvailable = (delayMs: number) =>
+      new Promise<{ available: boolean; error: string | null }>((resolve) => {
+        setTimeout(() => resolve({ available: true, error: null }), delayMs);
+      });
+    const controller = new AbortController();
+    const checkedProviders: string[] = [];
+    const manager = {
+      getProviderAvailability: vi.fn(async (provider: string) => {
+        checkedProviders.push(provider);
+        return await delayedAvailable(100);
+      }),
+    } as unknown as AgentManager;
+
+    const promise = generateStructuredAgentResponseWithFallbackResult({
+      manager,
+      cwd: "/tmp/project",
+      prompt: "Return JSON",
+      schema,
+      providers: [{ provider: "claude" }, { provider: "codex" }],
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 10);
+
+    await expect(promise).rejects.toBeInstanceOf(StructuredAgentAbortedError);
+    expect(checkedProviders).toEqual(["claude"]);
+  });
+
+  it("cleans up a late-created agent when aborted during createAgent", async () => {
+    const controller = new AbortController();
+    let resolveCreate!: (value: { id: string }) => void;
+    const closeAgent = vi.fn(async () => undefined);
+    const deleteAgentState = vi.fn(async () => undefined);
+    const manager = {
+      createAgent: vi.fn(
+        async () =>
+          await new Promise<{ id: string }>((resolve) => {
+            resolveCreate = resolve;
+          }),
+      ),
+      runAgent: vi.fn(),
+      closeAgent,
+      deleteAgentState,
+    } as unknown as AgentManager;
+
+    const promise = generateStructuredAgentResponse({
+      manager,
+      agentConfig: { provider: "codex", cwd: "/tmp/project", internal: true },
+      prompt: "Return JSON",
+      schema,
+      signal: controller.signal,
+      timeoutMs: 5_000,
+    });
+    controller.abort();
+    await expect(promise).rejects.toBeInstanceOf(StructuredAgentAbortedError);
+
+    resolveCreate({ id: "late-agent" });
+    await vi.waitFor(() => {
+      expect(closeAgent).toHaveBeenCalledWith("late-agent");
+      expect(deleteAgentState).toHaveBeenCalledWith("late-agent");
+    });
+  });
+
+  it("enforces the shared deadline during slow availability checks and bounds hanging cleanup", async () => {
+    vi.useFakeTimers();
+    try {
+      const delayedAvailable = (delayMs: number) =>
+        new Promise<{ available: boolean; error: string | null }>((resolve) => {
+          setTimeout(() => resolve({ available: true, error: null }), delayMs);
+        });
+      const slowManager = {
+        getProviderAvailability: vi.fn(async () => await delayedAvailable(500)),
+      } as unknown as AgentManager;
+
+      const fallbackPromise = generateStructuredAgentResponseWithFallbackResult({
+        manager: slowManager,
+        cwd: "/tmp/project",
+        prompt: "Return JSON",
+        schema,
+        providers: [{ provider: "claude" }, { provider: "codex" }],
+        timeoutMs: 50,
+      });
+      const fallbackExpectation = expect(fallbackPromise).rejects.toBeInstanceOf(
+        StructuredAgentFallbackError,
+      );
+      await vi.advanceTimersByTimeAsync(60);
+      await fallbackExpectation;
+
+      const closeAgent = vi.fn(async () => await new Promise<void>(() => undefined));
+      const deleteAgentState = vi.fn(async () => undefined);
+      const hangingCleanupManager = {
+        createAgent: vi.fn(async () => ({ id: "ephemeral-1" })),
+        runAgent: vi.fn(async () => ({ finalText: '{"summary":"ok"}', timeline: [] })),
+        closeAgent,
+        deleteAgentState,
+      } as unknown as AgentManager;
+
+      const genPromise = generateStructuredAgentResponse({
+        manager: hangingCleanupManager,
+        agentConfig: { provider: "codex", cwd: "/tmp/project", internal: true },
+        prompt: "Return JSON",
+        schema,
+        timeoutMs: 1_000,
+      });
+      const genExpectation = expect(genPromise).resolves.toEqual({ summary: "ok" });
+      await vi.advanceTimersByTimeAsync(CLEANUP_TIMEOUT_MS + 10);
+      await genExpectation;
+      expect(closeAgent).toHaveBeenCalledWith("ephemeral-1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clamps timeoutMs above MAX_STRUCTURED_GENERATION_TIMEOUT_MS", () => {
+    expect(clampStructuredGenerationTimeoutMs(99_999_999)).toBe(
+      MAX_STRUCTURED_GENERATION_TIMEOUT_MS,
+    );
+    expect(clampStructuredGenerationTimeoutMs(0)).toBe(1);
+    expect(clampStructuredGenerationTimeoutMs(Number.NaN)).toBe(300_000);
+  });
+
+  it("rejects pattern/patternProperties, allows $async property names, and enforces ownProperties", async () => {
+    for (const badSchema of [
+      { type: "object", properties: { name: { type: "string", pattern: "^[a-z]+$" } } },
+      { type: "object", patternProperties: { "^x-": { type: "string" } } },
+    ]) {
+      expect(() => prepareStructuredJsonSchemaValidator(badSchema)).toThrow(
+        StructuredAgentSchemaError,
+      );
+    }
+
+    const literalAsyncProp = prepareStructuredJsonSchemaValidator({
+      type: "object",
+      properties: { $async: { type: "string" } },
+      required: ["$async"],
+    });
+    expect(literalAsyncProp.validate({ $async: "ok" })).toEqual({
+      ok: true,
+      value: { $async: "ok" },
+    });
+
+    const ctorValidator = prepareStructuredJsonSchemaValidator({
+      type: "object",
+      properties: { constructor: { type: "string" } },
+      required: ["constructor"],
+    });
+    expect(ctorValidator.validate({}).ok).toBe(false);
+    expect(ctorValidator.validate({ constructor: "value" })).toEqual({
+      ok: true,
+      value: { constructor: "value" },
+    });
+  });
+
+  it("reclaims an agent that fulfilled before abort propagated and preserves timedOut on fallback errors", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const closeAgent = vi.fn(async () => undefined);
+      const deleteAgentState = vi.fn(async () => undefined);
+      const alreadyResolvedCreate = {
+        createAgent: vi.fn(async () => {
+          controller.abort();
+          return { id: "already-fulfilled-agent" };
+        }),
+        runAgent: vi.fn(),
+        closeAgent,
+        deleteAgentState,
+      } as unknown as AgentManager;
+
+      await expect(
+        generateStructuredAgentResponse({
+          manager: alreadyResolvedCreate,
+          agentConfig: { provider: "codex", cwd: "/tmp/project", internal: true },
+          prompt: "Return JSON",
+          schema,
+          signal: controller.signal,
+          timeoutMs: 5_000,
+        }),
+      ).rejects.toBeInstanceOf(StructuredAgentAbortedError);
+
+      await vi.waitFor(() => {
+        expect(closeAgent).toHaveBeenCalledTimes(1);
+        expect(closeAgent).toHaveBeenCalledWith("already-fulfilled-agent");
+        expect(deleteAgentState).toHaveBeenCalledTimes(1);
+        expect(deleteAgentState).toHaveBeenCalledWith("already-fulfilled-agent");
+      });
+
+      const slowProbe = (delayMs: number) =>
+        new Promise<{ available: boolean; error: string | null }>((resolve) => {
+          setTimeout(() => resolve({ available: true, error: null }), delayMs);
+        });
+      const slowManager = {
+        getProviderAvailability: vi.fn(async () => await slowProbe(500)),
+      } as unknown as AgentManager;
+
+      const preparedValidator = prepareStructuredJsonSchemaValidator({
+        type: "object",
+        properties: { summary: { type: "string" } },
+        required: ["summary"],
+      });
+      const fallbackPromise = generateStructuredAgentResponseWithFallbackResult({
+        manager: slowManager,
+        cwd: "/tmp/project",
+        prompt: "Return JSON",
+        schema: { type: "object" },
+        preparedValidator,
+        providers: [{ provider: "claude" }],
+        timeoutMs: 50,
+      });
+      const caught = fallbackPromise.catch((err: unknown) => err);
+      await vi.advanceTimersByTimeAsync(60);
+      const err = await caught;
+      expect(err).toBeInstanceOf(StructuredAgentFallbackError);
+      expect((err as StructuredAgentFallbackError).timedOut).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects draft-07 object dependencies with regex and local $ref while allowing array dependencies", () => {
+    expect(() =>
+      prepareStructuredJsonSchemaValidator({
+        type: "object",
+        dependencies: {
+          a: { properties: { b: { type: "string", pattern: "^a+$" } } },
+        },
+      }),
+    ).toThrow(StructuredAgentSchemaError);
+
+    expect(() =>
+      prepareStructuredJsonSchemaValidator({
+        type: "object",
+        properties: { meta: { const: { pattern: "^a+$" } } },
+        $ref: "#/properties/meta/const",
+      }),
+    ).toThrow(StructuredAgentSchemaError);
+
+    const arrayDep = prepareStructuredJsonSchemaValidator({
+      type: "object",
+      dependencies: { a: ["b"] },
+    });
+    expect(arrayDep.validate({ a: 1 }).ok).toBe(false);
+    expect(arrayDep.validate({ a: 1, b: 2 }).ok).toBe(true);
+  });
+
+  it("rejects non-finite JSON numbers before schema validation and retries", async () => {
+    const anySchema = { type: "object", properties: { value: { type: "number" }, extra: {} } };
+    const { caller, prompts } = createScriptedCaller([
+      '{"value":1e309}',
+      '{"value":1,"extra":{"nested":-1e309}}',
+      '{"value":42,"extra":{"nested":3}}',
+    ]);
+    const result = await getStructuredAgentResponse({
+      caller,
+      prompt: "Return numbers",
+      schema: anySchema,
+      maxRetries: 2,
+    });
+    expect(result).toEqual({ value: 42, extra: { nested: 3 } });
+    expect(prompts).toHaveLength(3);
+  });
+
+  it("converts a late rejection after deadline to timeout while preserving abort precedence", async () => {
+    const nowSpy = vi.spyOn(performance, "now");
+    let now = 100;
+    nowSpy.mockImplementation(() => now);
+    try {
+      const lateReject = new Promise<string>((_, reject) => {
+        setTimeout(() => {
+          now = 250;
+          reject(new Error("provider failed late"));
+        }, 5);
+      });
+      await expect(raceWithDeadlineAndSignal(lateReject, 200, 100)).rejects.toBeInstanceOf(
+        StructuredAgentTimeoutError,
+      );
+
+      const controller = new AbortController();
+      now = 100;
+      const lateAbortReject = new Promise<string>((_, reject) => {
+        setTimeout(() => {
+          now = 250;
+          controller.abort();
+          reject(new Error("provider failed after abort"));
+        }, 5);
+      });
+      await expect(
+        raceWithDeadlineAndSignal(lateAbortReject, 200, 100, controller.signal),
+      ).rejects.toBeInstanceOf(StructuredAgentAbortedError);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("handles deeply nested JSON and deeply nested non-finite numbers iteratively and retries", async () => {
+    const deepArray = `${"[".repeat(20_000)}${"]".repeat(20_000)}`;
+    const deepInfinity = `${"[".repeat(10_000)}1e309${"]".repeat(10_000)}`;
+    const speechSchema = {
+      type: "object",
+      properties: { speech: { type: "string" } },
+      required: ["speech"],
+    };
+    const { caller, prompts } = createScriptedCaller([deepArray, deepInfinity, '{"speech":"ok"}']);
+    const result = await getStructuredAgentResponse({
+      caller,
+      prompt: "Return speech",
+      schema: speechSchema,
+      maxRetries: 2,
+    });
+    expect(result).toEqual({ speech: "ok" });
+    expect(prompts).toHaveLength(3);
   });
 });
