@@ -1,3 +1,4 @@
+import { MAX_CHAT_SEARCH_QUERY_LENGTH } from "@getpaseo/protocol/messages";
 import {
   createContext,
   useCallback,
@@ -13,15 +14,20 @@ import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { PaneFind, findShortcutPlatform, isFindShortcut, type PaneFindHandle } from "@/pane-find";
 import { Button } from "@/components/ui/button";
-import { usePaneFocus } from "@/panels/pane-context";
+import { SegmentedControl, type SegmentedControlOption } from "@/components/ui/segmented-control";
+import { useEnclosingPaneContext, usePaneFocus } from "@/panels/pane-context";
 import { useRetainedPanelActive } from "@/components/retained-panel";
+import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import { hasActiveOverlay } from "@/keyboard";
 import { isImeComposingKeyboardEvent } from "@/utils/keyboard-ime";
 import { getHostRuntimeStore } from "@/runtime/host-runtime";
+import { useCrossTabFindStore, type CrossTabFindScope } from "@/stores/cross-tab-find-store";
 import { planTimelinePromptJump } from "@/timeline/timeline-sync-plan";
 import { ChatFindModel, type ChatFindFailure } from "./model";
 import { createFindViewport } from "./viewport.web";
 import type { ChatFindProps, ChatFindExpansionProps } from "./types";
+
+type ChatFindScopeOption = "this" | CrossTabFindScope;
 
 const SelectedMessage = createContext<string | null>(null);
 const FAILURE_TEXT: Record<ChatFindFailure, string> = {
@@ -70,7 +76,13 @@ export function ChatFind({
   bindings.current = { viewportRef, revealLoadedMessage, visibleMessageIds };
   const [highlightName] = useState(() => `paseo-chat-find-${++nextHighlightId}`);
   const { isInteractive } = usePaneFocus();
+  const pane = useEnclosingPaneContext();
+  const paneWorkspaceKey = pane
+    ? buildWorkspaceTabPersistenceKey({ serverId: pane.serverId, workspaceId: pane.workspaceId })
+    : null;
+  const paneTabId = pane?.tabId ?? null;
   const active = useRetainedPanelActive();
+  const pendingJump = useCrossTabFindStore((state) => state.pendingJump);
   const model = useMemo(
     () =>
       new ChatFindModel({
@@ -103,6 +115,26 @@ export function ChatFind({
     if (!active) model.close();
   }, [active, model]);
   useEffect(() => {
+    if (!active || !isInteractive || !pendingJump || !paneWorkspaceKey || !paneTabId) return;
+    if (
+      pendingJump.serverId !== serverId ||
+      pendingJump.agentId !== agentId ||
+      pendingJump.workspaceKey !== paneWorkspaceKey ||
+      pendingJump.tabId !== paneTabId
+    ) {
+      return;
+    }
+    const jump = useCrossTabFindStore.getState().consumeJump({
+      serverId,
+      agentId,
+      workspaceKey: paneWorkspaceKey,
+      tabId: paneTabId,
+    });
+    if (!jump) return;
+    model.openAndJumpToSeq(jump.query, jump.seq, jump.epoch);
+    widget.current?.focus();
+  }, [active, isInteractive, pendingJump, serverId, agentId, paneWorkspaceKey, paneTabId, model]);
+  useEffect(() => {
     if (!active || !isInteractive) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || hasActiveOverlay() || isImeComposingKeyboardEvent(event))
@@ -121,6 +153,28 @@ export function ChatFind({
     model.close();
     viewportRef.current?.focus?.();
   }, [model, viewportRef]);
+  const handleScopeChange = useCallback(
+    (nextScope: ChatFindScopeOption) => {
+      if (nextScope === "this") return;
+      const currentQuery = model.getSnapshot().query;
+      model.close();
+      viewportRef.current?.focus?.();
+      useCrossTabFindStore.getState().openFind({ scope: nextScope, query: currentQuery });
+    },
+    [model, viewportRef],
+  );
+  const scopeOptions = useMemo<SegmentedControlOption<ChatFindScopeOption>[]>(
+    () => [
+      { value: "this", label: t("crossTabFind.scopeThisTab"), testID: "chat-find-scope-this" },
+      {
+        value: "workspace",
+        label: t("crossTabFind.scopeWorkspace"),
+        testID: "chat-find-scope-workspace",
+      },
+      { value: "all", label: t("crossTabFind.scopeAll"), testID: "chat-find-scope-all" },
+    ],
+    [t],
+  );
   let status = "";
   if (state.phase === "searching") status = t("paneFind.searching");
   else if (state.phase === "loading") status = t("paneFind.loading");
@@ -135,9 +189,18 @@ export function ChatFind({
       <SelectedMessage.Provider value={state.selectedItemId}>{children}</SelectedMessage.Provider>
       {state.open && (
         <View style={styles.overlay} dataSet={WIDGET_DATASET}>
+          <SegmentedControl
+            size="sm"
+            variant="pills"
+            options={scopeOptions}
+            value="this"
+            onValueChange={handleScopeChange}
+            style={styles.scopeBar}
+          />
           <PaneFind
             ref={widget}
             query={state.query}
+            maxQueryLength={MAX_CHAT_SEARCH_QUERY_LENGTH}
             status={status}
             canNavigate={state.phase === "ready" && state.count > 0}
             onQueryChange={model.setQuery}
@@ -165,6 +228,10 @@ const styles = StyleSheet.create((theme) => ({
     right: theme.spacing[3],
     zIndex: 10,
     maxWidth: "100%",
+    alignItems: "flex-end",
+  },
+  scopeBar: {
+    marginBottom: theme.spacing[1],
   },
   error: {
     flexDirection: "row",

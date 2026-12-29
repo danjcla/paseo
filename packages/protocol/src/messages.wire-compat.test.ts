@@ -13,6 +13,9 @@ import {
   WorkspaceSetupSnapshotSchema,
   WorkspaceSetupProgressMessageSchema,
   AgentTimelineEntryPayloadSchema,
+  AgentTimelineSearchRequestMessageSchema,
+  AgentTimelineSearchResponseMessageSchema,
+  MAX_CHAT_SEARCH_QUERY_LENGTH,
   CheckoutStatusResponseSchema,
   BranchSuggestionsRequestSchema,
   WorkspaceBaseBranchSetRequestSchema,
@@ -300,6 +303,19 @@ describe("wire schema compatibility", () => {
     expect(
       ServerInfoStatusPayloadSchema.parse({ ...payload, forkBuild: "djbclark fork 11" }).forkBuild,
     ).toBe("djbclark fork 11");
+  });
+
+  test("server info accepts optional crossTabTimelineSearch feature flag", () => {
+    const payload = { status: "server_info", serverId: "search-daemon" };
+    expect(
+      ServerInfoStatusPayloadSchema.parse(payload).features?.crossTabTimelineSearch,
+    ).toBeUndefined();
+    expect(
+      ServerInfoStatusPayloadSchema.parse({
+        ...payload,
+        features: { crossTabTimelineSearch: true },
+      }).features?.crossTabTimelineSearch,
+    ).toBe(true);
   });
 
   test("server info accepts optional machineKind and older clients drop it cleanly", () => {
@@ -964,5 +980,72 @@ describe("daemon tools config wire compatibility", () => {
       mcp: { injectIntoAgents: false },
       browserTools: { enabled: true },
     });
+  });
+
+  test("timeline search responses accept locations with and without snippet", () => {
+    const base = {
+      type: "agent.timeline.search.response",
+      payload: {
+        requestId: "req-1",
+        agentId: "agent-1",
+        epoch: "epoch-1",
+        locations: [{ seq: 3, role: "assistant", count: 2 }],
+        nextCursor: null,
+        error: null,
+      },
+    };
+    expect(
+      AgentTimelineSearchResponseMessageSchema.parse(base).payload.locations[0]?.snippet,
+    ).toBeUndefined();
+    const withSnippet = {
+      ...base,
+      payload: {
+        ...base.payload,
+        locations: [{ seq: 3, role: "assistant", count: 2, snippet: "…match preview…" }],
+      },
+    };
+    expect(
+      AgentTimelineSearchResponseMessageSchema.parse(withSnippet).payload.locations[0]?.snippet,
+    ).toBe("…match preview…");
+  });
+
+  test("timeline search requests keep legacy query string shape and optional excludeArchived", () => {
+    expect(
+      AgentTimelineSearchRequestMessageSchema.parse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-empty",
+        query: "",
+      }),
+    ).toMatchObject({ query: "" });
+
+    expect(
+      AgentTimelineSearchRequestMessageSchema.parse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-ws",
+        query: "   ",
+      }).query,
+    ).toBe("   ");
+
+    const oversized = `  ${"a".repeat(MAX_CHAT_SEARCH_QUERY_LENGTH + 10)}  `;
+    expect(
+      AgentTimelineSearchRequestMessageSchema.parse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-long",
+        query: oversized,
+      }).query,
+    ).toBe(oversized);
+
+    expect(
+      AgentTimelineSearchRequestMessageSchema.parse({
+        type: "agent.timeline.search.request",
+        agentId: "agent-1",
+        requestId: "req-exclude",
+        query: "needle",
+        excludeArchived: true,
+      }).excludeArchived,
+    ).toBe(true);
   });
 });

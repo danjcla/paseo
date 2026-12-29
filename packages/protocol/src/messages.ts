@@ -2442,12 +2442,16 @@ export const FetchAgentTimelineRequestMessageSchema = z.object({
   mergeWindow: z.boolean().optional(),
 });
 
+export const MAX_CHAT_SEARCH_QUERY_LENGTH = 512;
+
 export const AgentTimelineSearchRequestMessageSchema = z.object({
   type: z.literal("agent.timeline.search.request"),
   agentId: z.string(),
   requestId: z.string(),
   query: z.string(),
   cursor: z.number().int().nonnegative().optional(),
+  // When true, skip archived agents and archived workspaces (used by cross-tab open-agent search).
+  excludeArchived: z.boolean().optional(),
 });
 
 export const AgentTimelineListPromptsRequestMessageSchema = z.object({
@@ -4720,6 +4724,8 @@ export const ServerInfoStatusPayloadSchema = z
         agentTimelinePromptIndex: z.boolean().optional(),
         // COMPAT(agentHistorySearch): added in v0.3.0, remove gate after 2027-02-07.
         agentHistorySearch: z.boolean().optional(),
+        // COMPAT(crossTabTimelineSearch): added in v0.21.1-fork16, remove gate after 2027-06-29.
+        crossTabTimelineSearch: z.boolean().optional(),
         // COMPAT(checkoutRefresh): added in v0.1.86, remove gate after 2026-11-29.
         checkoutRefresh: z.boolean().optional(),
         // COMPAT(workspaceMultiplicity): added in v0.1.97, drop the gate when floor >= v0.1.97
@@ -5924,6 +5930,9 @@ export const AgentTimelineSearchResponseMessageSchema = z.object({
         // Estimated occurrences in the message; the client verifies against rendered text.
         // COMPAT(timelineSearchCount): added in v0.9.0, remove optional after 2027-09-22.
         count: z.number().int().positive().optional(),
+        // Plain-text excerpt around the first match in the message for cross-tab result previews.
+        // COMPAT(timelineSearchSnippet): added in v0.21.1-fork16, remove optional after 2027-06-29.
+        snippet: z.string().optional(),
       }),
     ),
     nextCursor: z.number().int().nonnegative().nullable(),

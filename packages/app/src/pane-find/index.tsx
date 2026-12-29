@@ -59,6 +59,7 @@ export interface PaneFindHandle {
 
 export interface PaneFindProps {
   query: string;
+  maxQueryLength?: number;
   status: string;
   canNavigate: boolean;
   onQueryChange(query: string): void;
@@ -88,10 +89,21 @@ const FindField = forwardRef<
     onChangeText(value: string): void;
     onKeyPress(event: NativeSyntheticEvent<TextInputKeyPressEventData>): void;
     autoFocus?: boolean;
+    maxLength?: number;
     returnKeyType?: TextInputProps["returnKeyType"];
   }
 >(function FindField(
-  { label, initialValue, height, trailing, onChangeText, onKeyPress, autoFocus, returnKeyType },
+  {
+    label,
+    initialValue,
+    height,
+    trailing,
+    onChangeText,
+    onKeyPress,
+    autoFocus,
+    maxLength,
+    returnKeyType,
+  },
   ref,
 ) {
   const [focused, setFocused] = useState(false);
@@ -118,6 +130,7 @@ const FindField = forwardRef<
         ref={ref}
         autoFocus={autoFocus}
         initialValue={initialValue}
+        maxLength={maxLength}
         onChangeText={onChangeText}
         onKeyPress={onKeyPress}
         onFocus={onFocus}
@@ -137,7 +150,17 @@ const FindField = forwardRef<
 
 /** Pane-local chrome. The content owner supplies search state and commands. */
 export const PaneFind = forwardRef<PaneFindHandle, PaneFindProps>(function PaneFind(
-  { query, status, canNavigate, onQueryChange, onNext, onPrevious, onClose, replace },
+  {
+    query,
+    maxQueryLength,
+    status,
+    canNavigate,
+    onQueryChange,
+    onNext,
+    onPrevious,
+    onClose,
+    replace,
+  },
   ref,
 ) {
   const { t } = useTranslation();
@@ -257,6 +280,7 @@ export const PaneFind = forwardRef<PaneFindHandle, PaneFindProps>(function PaneF
             label={t("paneFind.placeholder")}
             initialValue={query}
             height={rowHeight}
+            maxLength={maxQueryLength}
             returnKeyType="search"
             trailing={matchCount}
             onChangeText={onQueryChange}
