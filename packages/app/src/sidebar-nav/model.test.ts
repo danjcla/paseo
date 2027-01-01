@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import type { PluginSidebarGroup } from "@/plugins/sidebar-groups";
 import {
   applySharedSidebarNavOrder,
   builtinSidebarNavShortcutAction,
@@ -12,20 +11,10 @@ import {
   type SidebarNavItem,
   type SidebarNavPreference,
 } from "./model";
+import { testFooterSidebarGroup, testHeaderSidebarGroup } from "./testing";
 
-function group(pluginId: string, contributionId: string): PluginSidebarGroup {
-  return {
-    kind: "item",
-    key: `${pluginId}/sidebar/${contributionId}`,
-    pluginId,
-    contributionId,
-    title: contributionId,
-    targets: [],
-  };
-}
-
-const kanban = group("kanban", "board");
-const notes = group("notes", "inbox");
+const kanban = testHeaderSidebarGroup("kanban", "board");
+const notes = testHeaderSidebarGroup("notes", "inbox");
 const kanbanKey = pluginSidebarNavKey(kanban);
 const notesKey = pluginSidebarNavKey(notes);
 
@@ -318,14 +307,14 @@ describe("moveSidebarNavItem", () => {
 
 describe("builtinSidebarNavShortcutAction", () => {
   it("maps only the builtins that have a keyboard shortcut", () => {
-    expect(builtinSidebarNavShortcutAction("new-workspace")).toBe("paseo/workspace.new");
-    expect(builtinSidebarNavShortcutAction("search")).toBe("paseo/command-center.toggle");
+    expect(builtinSidebarNavShortcutAction("new-workspace")).toBe("paseo.workspace.new");
+    expect(builtinSidebarNavShortcutAction("search")).toBe("paseo.command-center.toggle");
     expect(builtinSidebarNavShortcutAction("schedules")).toBeNull();
   });
 });
 
 describe("footer section", () => {
-  const sync = group("sync", "status");
+  const sync = testFooterSidebarGroup("sync", "status");
   const syncKey = pluginSidebarNavKey(sync);
 
   it("resolves the Usage item first, then plugin rows", () => {
@@ -450,7 +439,7 @@ describe("applySharedSidebarNavOrder", () => {
 
     const resolved = resolveSidebarNavItems({
       section: "header",
-      pluginGroups: [group("pr-radar", "inbox")],
+      pluginGroups: [testHeaderSidebarGroup("pr-radar", "inbox")],
       preferences: next,
     });
     expect(resolved.map((item) => item.key)).toEqual([

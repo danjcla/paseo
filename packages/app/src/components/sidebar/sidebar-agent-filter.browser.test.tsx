@@ -10,10 +10,11 @@ import { SafeAreaInsetsContext } from "react-native-safe-area-context";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { LeftSidebar } from "@/components/left-sidebar";
-import { SidebarModelProvider } from "@/components/sidebar/sidebar-model";
+import { SidebarModelProvider } from "@/components/sidebar/workspaces";
 import { SidebarCalloutProvider } from "@/contexts/sidebar-callout-context";
 import { ToastProvider } from "@/contexts/toast-context";
 import { CoreActionsProvider } from "@/core-actions";
+import { DragProvider } from "@/dnd";
 import { AddHostProvider } from "@/hosts/add-host";
 import { defaultHostAppearance } from "@/hosts/appearance";
 import { i18n } from "@/i18n/i18next";
@@ -167,9 +168,10 @@ function seedHostAndWorkspaces(workspaces: WorkspaceDescriptor[], agents: Agent[
     SERVER_ID,
     new Map(workspaces.map((workspace) => [workspace.id, workspace] as const)),
   );
-  useSessionStore
-    .getState()
-    .setAgents(SERVER_ID, new Map(agents.map((agent) => [agent.id, agent] as const)));
+  const hostRuntime = getHostRuntimeStore();
+  for (const agent of agents) {
+    hostRuntime.acceptAgentSnapshot(SERVER_ID, agent);
+  }
   useSessionStore.getState().setHasHydratedWorkspaces(SERVER_ID, true);
   useSessionStore.getState().setHasWorkspaceDirectorySnapshot(SERVER_ID, true);
 }
@@ -222,7 +224,9 @@ function LayoutProviders({ children }: { children: ReactNode }) {
       <ShellLayoutProvider intent={DESKTOP_INTENT}>
         <WindowChromeProvider>
           <AddHostProvider>
-            <PortalProvider>{children}</PortalProvider>
+            <PortalProvider>
+              <DragProvider>{children}</DragProvider>
+            </PortalProvider>
           </AddHostProvider>
         </WindowChromeProvider>
       </ShellLayoutProvider>

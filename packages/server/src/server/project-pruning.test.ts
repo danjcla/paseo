@@ -1,15 +1,16 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { createTempDirSync, removeTempDirSync } from "../test-utils/temp-dir.js";
 import { createTestLogger } from "../test-utils/test-logger.js";
 import { pruneDeadProjects, type PruneDeadProjectsInput } from "./project-pruning.js";
+import type { SqliteWorkspaceRegistry } from "./sqlite-workspace-registry.js";
+import { createTestWorkspaceRegistry } from "./test-utils/workspace-registry.js";
 import {
   createPersistedProjectRecord,
   createPersistedWorkspaceRecord,
   FileBackedProjectRegistry,
-  FileBackedWorkspaceRegistry,
 } from "./workspace-registry.js";
 
 const logger = createTestLogger();
@@ -17,20 +18,18 @@ const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 
 let tmpDir: string;
 let projectRegistry: FileBackedProjectRegistry;
-let workspaceRegistry: FileBackedWorkspaceRegistry;
+let workspaceRegistry: SqliteWorkspaceRegistry;
 
 beforeEach(async () => {
-  tmpDir = mkdtempSync(path.join(os.tmpdir(), "project-pruning-"));
+  tmpDir = createTempDirSync("project-pruning-", { cleanup: "manual" });
   projectRegistry = new FileBackedProjectRegistry(path.join(tmpDir, "projects.json"), logger);
-  workspaceRegistry = new FileBackedWorkspaceRegistry(path.join(tmpDir, "workspaces.json"), logger);
-  // A daemon that has never saved a workspace has no file; pruning waits for one.
-  writeFileSync(path.join(tmpDir, "workspaces.json"), "[]");
+  workspaceRegistry = createTestWorkspaceRegistry({ paseoHome: tmpDir, logger });
   await projectRegistry.initialize();
   await workspaceRegistry.initialize();
 });
 
 afterEach(() => {
-  rmSync(tmpDir, { recursive: true, force: true });
+  removeTempDirSync(tmpDir);
 });
 
 async function addProject(projectId: string, rootPath: string, archivedAt: string | null = null) {
@@ -278,7 +277,7 @@ describe("pruneDeadProjects", () => {
 
   test("removes nothing when the workspace registry file is missing", async () => {
     await addProject("dead", path.join(tmpDir, "dead"));
-    const absent = new FileBackedWorkspaceRegistry(path.join(tmpDir, "absent.json"), logger);
+    const absent = createTestWorkspaceRegistry({ paseoHome: path.join(tmpDir, "absent"), logger });
 
     await expect(prune({ workspaceRegistry: absent })).rejects.toThrow("file is missing");
     expect(await projectIds()).toEqual(["dead"]);
@@ -286,11 +285,24 @@ describe("pruneDeadProjects", () => {
 
   test("removes nothing when the workspace registry failed to load", async () => {
     await addProject("dead", path.join(tmpDir, "dead"));
-    const corruptPath = path.join(tmpDir, "corrupt.json");
-    writeFileSync(corruptPath, "{ not json");
-    const corrupt = new FileBackedWorkspaceRegistry(corruptPath, logger);
+    const corruptHome = path.join(tmpDir, "corrupt-home");
+    const projectsDir = path.join(corruptHome, "projects");
+    mkdirSync(projectsDir, { recursive: true });
+    writeFileSync(path.join(projectsDir, "workspaces.json"), "{ not json");
+    const corrupt = createTestWorkspaceRegistry({ paseoHome: corruptHome, logger });
 
-    await expect(prune({ workspaceRegistry: corrupt })).rejects.toThrow("failed to load");
+    await expect(prune({ workspaceRegistry: corrupt })).rejects.toThrow();
+    expect(await projectIds()).toEqual(["dead"]);
+
+    await expect(
+      prune({
+        workspaceRegistry: {
+          listAll: async () => [],
+          hasPersistedState: async () => true,
+          hasLoadError: () => true,
+        },
+      }),
+    ).rejects.toThrow("failed to load");
     expect(await projectIds()).toEqual(["dead"]);
   });
 });

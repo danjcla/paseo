@@ -1,3 +1,4 @@
+import { createReadStream, type ReadStream } from "node:fs";
 import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -69,11 +70,7 @@ async function request(
   }
 }
 
-function createApp(options: {
-  enabled: boolean;
-  distDir: string | null;
-  publicDir?: string;
-}): express.Application {
+function createApp(options: { enabled: boolean; distDir: string | null }): express.Application {
   const app = express();
   app.use(
     createWebUiMiddleware({
@@ -84,24 +81,20 @@ function createApp(options: {
     }),
   );
   app.get("/api/health", (_req, res) => res.json({ ok: true }));
-  app.get("/mcp/agents", (_req, res) => res.json({ mcp: true }));
-  if (options.publicDir) {
-    app.use("/public", express.static(options.publicDir));
-  }
+  app.get("/mcp", (_req, res) => res.json({ mcp: true }));
+  app.get("/mcp/test", (_req, res) => res.json({ mcp: true }));
+  app.get("/_internal/mcp/agents", (_req, res) => res.json({ mcp: true }));
   return app;
 }
 
 describe("daemon web UI route module", () => {
   let tempRoot: string;
   let distDir: string;
-  let publicDir: string;
 
   beforeEach(async () => {
     tempRoot = await mkdtemp(path.join(os.tmpdir(), "paseo-web-ui-"));
     distDir = path.join(tempRoot, "dist");
-    publicDir = path.join(tempRoot, "public");
     await mkdir(path.join(distDir, "_expo", "static", "js", "web"), { recursive: true });
-    await mkdir(publicDir, { recursive: true });
 
     await writeFile(
       path.join(distDir, "index.html"),
@@ -120,7 +113,6 @@ describe("daemon web UI route module", () => {
       "console.log('gzip');",
     );
     await writeFile(path.join(distDir, "styles.css"), "body { color: red; }");
-    await writeFile(path.join(publicDir, "asset.txt"), "public asset");
   });
 
   afterEach(async () => {
@@ -128,7 +120,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("returns 404 when web UI is disabled", async () => {
-    const app = createApp({ enabled: false, distDir, publicDir });
+    const app = createApp({ enabled: false, distDir });
 
     const res = await request(app, "GET", "/");
 
@@ -137,7 +129,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("returns 404 when dist directory is missing", async () => {
-    const app = createApp({ enabled: true, distDir: path.join(tempRoot, "missing"), publicDir });
+    const app = createApp({ enabled: true, distDir: path.join(tempRoot, "missing") });
 
     const res = await request(app, "GET", "/");
 
@@ -145,7 +137,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("serves index.html with injected initial connection hint", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/");
 
@@ -158,7 +150,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("injects hint before closing head tag", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/index.html");
 
@@ -166,7 +158,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("escapes the injected host hint for inline script safety", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/", {
       host: "evil.test</script><script>alert(1)</script>",
@@ -178,7 +170,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("falls back to index.html for SPA deep links", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/h/some-server-id/agent/123");
 
@@ -189,11 +181,11 @@ describe("daemon web UI route module", () => {
 
   test.each([
     "/.well-known/oauth-protected-resource",
-    "/.well-known/oauth-protected-resource/mcp/agents",
+    "/.well-known/oauth-protected-resource/_internal/mcp/agents",
     "/.well-known/oauth-authorization-server",
     "/.well-known/openid-configuration",
   ])("returns a JSON 404 instead of the SPA for missing %s", async (requestPath) => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", requestPath);
 
@@ -205,7 +197,7 @@ describe("daemon web UI route module", () => {
   test("serves well-known files that exist in the dist directory", async () => {
     await mkdir(path.join(distDir, ".well-known"), { recursive: true });
     await writeFile(path.join(distDir, ".well-known", "security.json"), '{"ok":true}');
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/.well-known/security.json");
 
@@ -215,7 +207,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("serves static assets", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/styles.css");
 
@@ -225,7 +217,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("selects brotli precompressed asset when accepted", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js", {
       "accept-encoding": "br, gzip",
@@ -238,7 +230,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("selects gzip precompressed asset when brotli is not accepted", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js", {
       "accept-encoding": "gzip",
@@ -249,18 +241,60 @@ describe("daemon web UI route module", () => {
     expect(res.body).toBe("console.log('gzip');");
   });
 
+  test.each([
+    ["br;q=0, gzip", "gzip"],
+    ["br;Q=0, gzip", "gzip"],
+    ["br;q=0.2, gzip;q=0.8", "gzip"],
+    ["gzip, deflate, br", "br"],
+    ["br;q=0, *;q=0.5", "gzip"],
+    ["gzip;q=0", undefined],
+    ["identity, br;q=0.5", undefined],
+    ["x-brotli", undefined],
+  ])("negotiates a static asset for Accept-Encoding: %s", async (header, expected) => {
+    const app = createApp({ enabled: true, distDir });
+    const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js", {
+      "accept-encoding": header,
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers["content-encoding"]).toBe(expected);
+    expect(res.headers.vary).toBe("Accept-Encoding");
+  });
+
+  test("serves an available gzip asset when the preferred Brotli file is missing", async () => {
+    await writeFile(path.join(distDir, "styles.css.gz"), "compressed css");
+    const app = createApp({ enabled: true, distDir });
+    const res = await request(app, "GET", "/styles.css", {
+      "accept-encoding": "br, gzip;q=0.8, identity;q=0",
+    });
+
+    expect(res.headers["content-encoding"]).toBe("gzip");
+    expect(res.body).toBe("compressed css");
+  });
+
+  test("rejects a static asset request when every available encoding is excluded", async () => {
+    const app = createApp({ enabled: true, distDir });
+    const res = await request(app, "HEAD", "/styles.css", {
+      "accept-encoding": "gzip, identity;q=0",
+    });
+
+    expect(res.status).toBe(406);
+    expect(res.headers.vary).toBe("Accept-Encoding");
+  });
+
   test("falls back to uncompressed asset when no encoding is accepted", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js");
 
     expect(res.status).toBe(200);
     expect(res.headers["content-encoding"]).toBeUndefined();
+    expect(res.headers.vary).toBe("Accept-Encoding");
     expect(res.body).toBe("console.log('uncompressed');");
   });
 
   test("does not catch /api/* paths", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/api/health");
 
@@ -268,26 +302,25 @@ describe("daemon web UI route module", () => {
     expect(res.body).toBe('{"ok":true}');
   });
 
-  test("does not catch /mcp/* paths", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+  test.each(["/mcp", "/mcp/test", "/_internal/mcp/agents"])("does not catch %s", async (route) => {
+    const app = createApp({ enabled: true, distDir });
 
-    const res = await request(app, "GET", "/mcp/agents");
+    const res = await request(app, "GET", route);
 
     expect(res.status).toBe(200);
     expect(res.body).toBe('{"mcp":true}');
   });
 
-  test("does not catch /public/* paths", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+  test("returns 404 for /public/* paths", async () => {
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/public/asset.txt");
 
-    expect(res.status).toBe(200);
-    expect(res.body).toBe("public asset");
+    expect(res.status).toBe(404);
   });
 
   test("sets no-cache headers for index.html", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/");
 
@@ -297,7 +330,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("sets immutable caching for hashed assets", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/_expo/static/js/web/index-abc123def4567890.js");
 
@@ -305,7 +338,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("sets no-cache for unhashed static assets", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "GET", "/styles.css");
 
@@ -313,7 +346,7 @@ describe("daemon web UI route module", () => {
   });
 
   test("only handles GET and HEAD requests", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
     app.post("/", (_req, res) => res.json({ posted: true }));
 
     const res = await request(app, "POST", "/");
@@ -323,11 +356,61 @@ describe("daemon web UI route module", () => {
   });
 
   test("responds to HEAD without a body", async () => {
-    const app = createApp({ enabled: true, distDir, publicDir });
+    const app = createApp({ enabled: true, distDir });
 
     const res = await request(app, "HEAD", "/");
 
     expect(res.status).toBe(200);
     expect(res.body).toBe("");
+  });
+
+  test("destroys the static file read stream when the response closes early", async () => {
+    await writeFile(path.join(distDir, "large.js"), Buffer.alloc(4 * 1024 * 1024, "a"));
+    let openedStream: ReadStream | null = null;
+    const app = express();
+    app.use(
+      createWebUiMiddleware({
+        enabled: true,
+        distDir,
+        label: "test-label",
+        logger,
+        createFileStream: (...args) => {
+          openedStream = createReadStream(...args);
+          return openedStream;
+        },
+      }),
+    );
+    const server = http.createServer(app);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      server.close();
+      throw new Error("Server did not bind to a TCP port");
+    }
+
+    try {
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: address.port,
+        path: "/large.js",
+        method: "GET",
+        headers: { host: `localhost:${address.port}` },
+      });
+      req.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ECONNRESET") throw error;
+      });
+      const responsePromise = once(req, "response") as Promise<[http.IncomingMessage]>;
+      req.end();
+      const [res] = await responsePromise;
+      res.on("error", () => undefined);
+      await once(res, "data");
+      res.destroy();
+      req.destroy();
+
+      await expect.poll(() => openedStream?.destroyed, { timeout: 10_000 }).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

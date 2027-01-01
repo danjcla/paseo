@@ -4,7 +4,7 @@ import path from "node:path";
 import type { ProjectPruneSkipReason } from "@getpaseo/protocol/messages";
 import type { Logger } from "pino";
 import { areEquivalentPaths } from "../utils/path.js";
-import { removeProjectCustomIcon } from "../utils/project-custom-icon.js";
+import { rm } from "node:fs/promises";
 import type {
   PersistedProjectRecord,
   ProjectRegistry,
@@ -41,7 +41,7 @@ export interface ProjectPruneResult {
 export interface PruneDeadProjectsInput {
   dryRun: boolean;
   projectRegistry: Pick<ProjectRegistry, "list" | "removeIf" | "hasLoadError">;
-  workspaceRegistry: Pick<WorkspaceRegistry, "listAll" | "existsOnDisk" | "hasLoadError">;
+  workspaceRegistry: Pick<WorkspaceRegistry, "listAll" | "hasPersistedState" | "hasLoadError">;
   paseoHome: string;
   logger: Logger;
   homeDirectory?: string;
@@ -81,18 +81,15 @@ export async function pruneDeadProjects(
     candidates.push(project);
   }
 
-  // Read workspaces after the slow filesystem pass so the answer is current.
-  const referenced = await listReferencedProjectIds(input.workspaceRegistry);
-  // A registry that failed to load reads as empty, which would make every
-  // project look unreferenced.
-  if (input.projectRegistry.hasLoadError?.() || input.workspaceRegistry.hasLoadError?.()) {
-    throw new Error("Project pruning is unavailable because a registry file failed to load");
-  }
-  if (candidates.length > 0 && !(await input.workspaceRegistry.existsOnDisk())) {
+  assertRegistriesLoaded(input);
+  if (candidates.length > 0 && !(await input.workspaceRegistry.hasPersistedState())) {
     throw new Error(
       "Project pruning is unavailable because the workspace registry file is missing",
     );
   }
+  // Read workspaces after the slow filesystem pass so the answer is current.
+  const referenced = await listReferencedProjectIds(input.workspaceRegistry);
+  assertRegistriesLoaded(input);
 
   for (const project of candidates) {
     if (referenced.has(project.projectId)) {
@@ -134,10 +131,10 @@ async function removeIfStillDead(
   });
   if (!removed) return refusal;
 
-  await removeProjectCustomIcon({
-    paseoHome: input.paseoHome,
-    projectId: scanned.projectId,
-  }).catch((error) => {
+  await rm(path.join(input.paseoHome, "project-icons", scanned.projectId), {
+    recursive: true,
+    force: true,
+  }).catch((error: unknown) => {
     input.logger.warn(
       { err: error, projectId: scanned.projectId },
       "Failed to clean up pruned project icon",
@@ -150,10 +147,24 @@ async function removeIfStillDead(
   return null;
 }
 
+function assertRegistriesLoaded(
+  input: Pick<PruneDeadProjectsInput, "projectRegistry" | "workspaceRegistry">,
+): void {
+  // A registry that failed to load reads as empty, which would make every
+  // project look unreferenced.
+  if (input.projectRegistry.hasLoadError?.() || input.workspaceRegistry.hasLoadError?.()) {
+    throw new Error("Project pruning is unavailable because a registry file failed to load");
+  }
+}
+
 async function listReferencedProjectIds(
   workspaceRegistry: Pick<WorkspaceRegistry, "listAll">,
 ): Promise<Set<string>> {
-  return new Set((await workspaceRegistry.listAll()).map((workspace) => workspace.projectId));
+  return new Set(
+    (await workspaceRegistry.listAll())
+      .map((workspace) => workspace.projectId)
+      .filter((id): id is string => id !== null),
+  );
 }
 
 function describe(project: PersistedProjectRecord): PrunedProject {

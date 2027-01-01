@@ -9,6 +9,7 @@ import {
   matchRanges,
   scoreMatch,
   scorePathMatch,
+  prepareTextFieldsMatcher,
   scoreTextFields,
   textFieldsMatchClass,
 } from "./text-match.js";
@@ -347,4 +348,16 @@ describe("matchAgentIdQuery", () => {
     expect(matchAgentIdQuery("42", id)).toBeNull();
     expect(matchAgentIdQuery("add", "a1b2c3d4-d5e6-4f78-9012-3456789abcde")).toBeNull();
   });
+});
+
+it.each([
+  { query: "stripe bulling", options: { typoTolerant: true } },
+  { query: "stripe bulling", options: { typoTolerant: false } },
+  { query: "strpe", options: { subsequence: true } },
+  { query: "strpe", options: { subsequence: false } },
+])("filters rows like scoring $query with $options", ({ query, options }) => {
+  const matches = prepareTextFieldsMatcher(query, options);
+  for (const fields of [["Stripe", "Billing"], ["Stripe"], ["Billing", "Stripe"], []]) {
+    expect(matches(fields)).toBe(scoreTextFields(query, fields, options) !== null);
+  }
 });

@@ -1,8 +1,5 @@
-import { type ChildProcess, fork, type ForkOptions } from "node:child_process";
-import { createRequire } from "node:module";
-import os from "node:os";
-import { pathToFileURL } from "node:url";
-import pLimit from "p-limit";
+import { type ChildProcess, fork } from "node:child_process";
+import pLimit, { type LimitFunction } from "p-limit";
 import { ZodError } from "zod";
 import type * as build from "./compiler-build.js";
 import type { PluginManifest } from "./manifest.js";
@@ -31,111 +28,139 @@ interface TaskResult {
 }
 
 const IDLE_TIMEOUT_MS = 1_000;
-export const DEFAULT_COMPILER_CONCURRENCY = Math.min(4, Math.max(1, os.availableParallelism() - 1));
+// Each worker holds a TypeScript heap and daemons run under a memory cap: do not scale with CPUs.
+const DEFAULT_POOL_SIZE = 2;
 const source = import.meta.url.endsWith(".ts");
 const workerUrl = new URL(
   source ? "./compiler-worker.ts" : "./compiler-worker.js",
   import.meta.url,
 );
 const workerExecArgv = source
-  ? ["--import", pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href]
+  ? [
+      "--experimental-strip-types",
+      "--import",
+      `data:text/javascript,${encodeURIComponent(
+        [
+          'import { register } from "node:module";',
+          'import { pathToFileURL } from "node:url";',
+          `register(${JSON.stringify(new URL("../../terminal/terminal-ts-loader.mjs", import.meta.url).href)}, pathToFileURL("./"));`,
+        ].join(" "),
+      )}`,
+    ]
   : [];
 
 interface CompilerProcess {
   child: ChildProcess;
   exited: Promise<void>;
-  idleTimer: ReturnType<typeof setTimeout> | null;
-  retired: boolean;
 }
 
-// Reuse a bounded pool of compiler workers during a startup or reload batch, then release
-// TypeScript and esbuild memory once idle. esbuild starts a native child; disconnecting IPC
-// lets the worker exit cleanly instead of leaving a zombie under the daemon PID.
-export class PluginCompiler {
-  private readonly queue: ReturnType<typeof pLimit>;
-  private readonly idleWorkers: CompilerProcess[] = [];
-  private readonly workers = new Set<CompilerProcess>();
+type CompilerLog = (data: Record<string, unknown>, message: string) => void;
 
-  constructor(
-    private readonly forkWorker: typeof fork = fork,
-    concurrency = DEFAULT_COMPILER_CONCURRENCY,
-  ) {
-    this.queue = pLimit(Math.max(1, concurrency));
+export class PluginCompiler {
+  private readonly limit: LimitFunction;
+  private readonly slots: CompilerSlot[];
+  /** Last released first, so tasks that do not overlap keep reusing one warm worker. */
+  private readonly freeSlots: CompilerSlot[];
+  private readonly accepted = new Set<Promise<unknown>>();
+
+  constructor(options: { forkWorker?: typeof fork; poolSize?: number } = {}) {
+    const poolSize = options.poolSize ?? DEFAULT_POOL_SIZE;
+    this.limit = pLimit(poolSize);
+    this.slots = Array.from(
+      { length: poolSize },
+      () => new CompilerSlot(options.forkWorker ?? fork),
+    );
+    this.freeSlots = [...this.slots];
   }
 
-  run<T extends CompilerTask>(
-    task: T,
-    onLog?: (data: Record<string, unknown>, message: string) => void,
-  ): Promise<TaskResult[T["kind"]]> {
-    return this.queue(async () => {
-      const worker = this.takeWorker() ?? this.startWorker();
-      worker.child.ref();
-      worker.child.channel?.ref();
+  run<T extends CompilerTask>(task: T, onLog?: CompilerLog): Promise<TaskResult[T["kind"]]> {
+    const result = this.limit(async () => {
+      const slot = this.freeSlots.pop()!;
       try {
-        return await this.request<T>(worker, task, onLog);
+        return await slot.run(task, onLog);
       } finally {
-        if (!worker.retired && worker.child.connected && this.workers.has(worker)) {
-          worker.child.unref();
-          worker.child.channel?.unref();
-          this.scheduleIdleStop(worker);
-        } else {
-          await worker.exited;
-        }
+        this.freeSlots.push(slot);
       }
     });
+    this.accepted.add(result);
+    const forget = () => this.accepted.delete(result);
+    void result.then(forget, forget);
+    return result;
   }
 
-  private takeWorker(): CompilerProcess | null {
-    while (this.idleWorkers.length > 0) {
-      const worker = this.idleWorkers.pop()!;
-      if (worker.idleTimer) {
-        clearTimeout(worker.idleTimer);
-        worker.idleTimer = null;
-      }
-      if (!worker.retired && worker.child.connected) {
-        return worker;
+  /** Finishes the tasks already accepted, then waits for every worker to exit. */
+  async close(): Promise<void> {
+    await Promise.allSettled(this.accepted);
+    await Promise.all(this.slots.map((slot) => slot.close()));
+  }
+}
+
+// One worker process and its lifetime. It is reused during a build batch, then released to free
+// TypeScript's heap. esbuild starts a native child. Terminating a worker thread closes its libuv
+// loop before it can reap that child, leaving a zombie under the daemon PID.
+class CompilerSlot {
+  private worker: CompilerProcess | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopping: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly forkWorker: typeof fork) {}
+
+  async run<T extends CompilerTask>(task: T, onLog?: CompilerLog): Promise<TaskResult[T["kind"]]> {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    await this.stopping;
+    const worker = this.worker ?? this.startWorker();
+    worker.child.ref();
+    worker.child.channel?.ref();
+    try {
+      return await this.request<T>(worker, task, onLog);
+    } finally {
+      if (this.worker === worker) {
+        worker.child.unref();
+        worker.child.channel?.unref();
+        this.idleTimer = setTimeout(() => this.stopWorker(worker), IDLE_TIMEOUT_MS);
+        this.idleTimer.unref();
+      } else {
+        await this.stopping;
       }
     }
-    return null;
   }
 
-  private scheduleIdleStop(worker: CompilerProcess): void {
-    if (worker.idleTimer) clearTimeout(worker.idleTimer);
-    worker.idleTimer = setTimeout(() => this.stopWorker(worker), IDLE_TIMEOUT_MS);
-    worker.idleTimer.unref();
-    this.idleWorkers.push(worker);
+  async close(): Promise<void> {
+    if (this.worker) {
+      // The caller is waiting for the exit, so the event loop has to stay alive for it.
+      this.worker.child.ref();
+      this.stopWorker(this.worker);
+    }
+    await this.stopping;
   }
 
   private startWorker(): CompilerProcess {
-    const options = {
+    const child = this.forkWorker(workerUrl, [], {
       execArgv: workerExecArgv,
       serialization: "advanced",
       stdio: ["ignore", "inherit", "inherit", "ipc"],
       windowsHide: true,
-    } satisfies ForkOptions & { windowsHide: boolean };
-    const child = this.forkWorker(workerUrl, [], options);
+    });
     const exited = new Promise<void>((resolve) => {
       child.once("exit", () => resolve());
       child.on("error", () => {
         if (child.pid === undefined) resolve();
       });
     });
-    const worker: CompilerProcess = { child, exited, idleTimer: null, retired: false };
-    this.workers.add(worker);
+    const worker = { child, exited };
+    this.worker = worker;
     child.once("disconnect", () => this.stopWorker(worker));
     void exited.then(() => this.stopWorker(worker));
     return worker;
   }
 
   private stopWorker(worker: CompilerProcess): void {
-    worker.retired = true;
-    if (worker.idleTimer) {
-      clearTimeout(worker.idleTimer);
-      worker.idleTimer = null;
-    }
-    const index = this.idleWorkers.indexOf(worker);
-    if (index !== -1) this.idleWorkers.splice(index, 1);
-    this.workers.delete(worker);
+    if (this.worker !== worker) return;
+    this.worker = null;
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+    this.stopping = worker.exited;
     // Close IPC so the compiler can finish any in-flight work and exit. Its
     // pipes close with it, ending esbuild's service.
     if (worker.child.connected) worker.child.disconnect();
@@ -144,7 +169,7 @@ export class PluginCompiler {
   private async request<T extends CompilerTask>(
     worker: CompilerProcess,
     task: T,
-    onLog?: (data: Record<string, unknown>, message: string) => void,
+    onLog?: CompilerLog,
   ): Promise<TaskResult[T["kind"]]> {
     let onMessage: (reply: CompilerReply) => void;
     let onError: (error: Error) => void;
@@ -192,7 +217,7 @@ const compiler = new PluginCompiler();
 
 export function runCompilerTask<T extends CompilerTask>(
   task: T,
-  onLog?: (data: Record<string, unknown>, message: string) => void,
+  onLog?: CompilerLog,
 ): Promise<TaskResult[T["kind"]]> {
   return compiler.run(task, onLog);
 }

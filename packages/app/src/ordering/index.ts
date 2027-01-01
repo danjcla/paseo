@@ -14,7 +14,10 @@ import { groupPluginSidebarItems } from "@/plugins/sidebar-groups";
 import { applySharedSidebarNavOrder } from "@/sidebar-nav/model";
 import { isOrderGesture, observeOrderIntents, reportOrderError, type OrderIntent } from "./intents";
 import { createOrderMove } from "./move";
-import { buildWorkspaceStructureProjects } from "@/projects/workspace-structure";
+import {
+  buildWorkspaceStructure,
+  type WorkspaceStructureProject,
+} from "@/projects/workspace-structure";
 import { collectAllTabs, collectAllPanes } from "@/stores/workspace-layout-actions";
 import {
   OrderReplica,
@@ -61,7 +64,7 @@ export interface ConnectOrderingInput {
 function completeSidebarBefore(
   kind: "pinned" | "workspaces",
   serverId: string,
-  projectId: string,
+  projectId: string | null,
   session: NonNullable<ReturnType<typeof useSessionStore.getState>["sessions"][string]>,
   before: readonly string[],
   after: readonly string[],
@@ -77,7 +80,8 @@ function completeSidebarBefore(
       .filter((id) => afterSet.has(id) && !present.has(id));
     return [...filteredBefore, ...defaultIds];
   }
-  const project = buildWorkspaceStructureProjects({
+  if (projectId === null) return filteredBefore;
+  const project = buildWorkspaceStructure({
     sessions: [
       {
         serverId,
@@ -86,7 +90,7 @@ function completeSidebarBefore(
       },
     ],
     workspaceSort: "manual",
-  }).find((candidate) =>
+  }).projects.find((candidate) =>
     candidate.hosts.some((host) => host.serverId === serverId && host.projectId === projectId),
   );
   const prefix = `${serverId}:`;
@@ -414,7 +418,7 @@ class SharedOrderingController {
   }
 
   private applyWorkspaceOrders(serverId: string, records: readonly OrderRecord[]): void {
-    let workspaceProjects: ReturnType<typeof buildWorkspaceStructureProjects> | undefined;
+    let workspaceProjects: WorkspaceStructureProject[] | undefined;
     for (const record of records) {
       const scope = record.scope;
       if (scope.kind === "sidebar") continue;
@@ -451,14 +455,14 @@ class SharedOrderingController {
       }
       // Resolve display identity through the same project boundary as the sidebar.
       // Only Manual reads this cache; Created/Last prompt retain their host order.
-      workspaceProjects ??= buildWorkspaceStructureProjects({
+      workspaceProjects ??= buildWorkspaceStructure({
         sessions: Object.entries(useSessionStore.getState().sessions).map(([id, session]) => ({
           serverId: id,
           projects: session.projects.values(),
           workspaces: session.workspaces.values(),
         })),
         workspaceSort: "manual",
-      });
+      }).projects;
       const project = workspaceProjects.find((candidate) =>
         candidate.hosts.some(
           (host) => host.serverId === serverId && host.projectId === scope.projectId,
@@ -777,10 +781,11 @@ class SharedOrderingController {
         reportOrderError({ kind: "unsupported" });
         return;
       }
+      if (intent.kind !== "pinned" && moved.projectId === null) return;
       const scope: OrderScope =
         intent.kind === "pinned"
           ? { kind: "pinned" }
-          : { kind: "workspaces", projectId: moved.projectId };
+          : { kind: "workspaces", projectId: moved.projectId! };
       if (!this.hosts.has(serverId) || this.hosts.get(serverId)!.deviceRevision === null)
         reportOrderError({ kind: "failed" });
       const completeBefore = completeSidebarBefore(

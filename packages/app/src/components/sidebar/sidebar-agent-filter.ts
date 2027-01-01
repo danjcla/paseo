@@ -89,11 +89,14 @@ function toWorkspaceCandidate(input: {
     ]),
     serverId: workspace.serverId,
     workspaceId: workspace.workspaceId,
-    project: {
-      viewKey: workspace.projectViewKey,
-      name: workspace.projectName,
-      iconDataUri: null,
-    },
+    project:
+      workspace.projectViewKey !== null && workspace.projectName !== null
+        ? {
+            viewKey: workspace.projectViewKey,
+            name: workspace.projectName,
+            iconDataUri: null,
+          }
+        : null,
     changeRequestNumber: workspace.prHint?.number ?? null,
     activityAt: workspace.statusEnteredAt,
     agents: agentGroup?.titled ?? EMPTY_WORKSPACE_AGENTS,
@@ -144,7 +147,7 @@ export function filterWorkspacesByQuery(input: {
     );
   }
 
-  const ranked = rankWorkspaces(candidates, input.query);
+  const ranked = rankWorkspaces({ workspaces: candidates, query: input.query });
   const workspaces: SidebarWorkspaceEntry[] = [];
   const matchedAgentByWorkspaceKey = new Map<string, CommandCenterWorkspaceAgent>();
   const rankByWorkspaceKey = new Map<string, number>();

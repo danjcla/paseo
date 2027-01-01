@@ -30,6 +30,7 @@ const { autoUpdaterMock, getAllWindowsMock, desktopSettingsMock } = vi.hoisted((
       },
       checkForUpdates: vi.fn(),
       downloadUpdate: vi.fn(),
+      setFeedURL: vi.fn(),
       on: vi.fn((event: string, handler: (value: unknown) => void) => {
         let set = handlers.get(event);
         if (!set) {
@@ -134,6 +135,37 @@ describe("checkForAppUpdate", () => {
     consoleError.mockRestore();
   });
 
+  it("treats ERR_UPDATER_NO_PUBLISHED_VERSIONS on Nightly as an unavailable update", async () => {
+    const error = Object.assign(new Error("No published versions on GitHub"), {
+      code: "ERR_UPDATER_NO_PUBLISHED_VERSIONS",
+    });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    autoUpdaterMock.checkForUpdates.mockImplementationOnce(async () => {
+      autoUpdaterMock.logger.error(error);
+      autoUpdaterMock.handlers.get("error")?.(error);
+      throw error;
+    });
+
+    const result = await checkForAppUpdate({
+      currentVersion: "0.21.7",
+      releaseChannel: "nightly",
+      intent: "manual",
+    });
+
+    expect(result).toEqual({
+      hasUpdate: false,
+      readyToInstall: false,
+      downloading: false,
+      currentVersion: "0.21.7",
+      latestVersion: "0.21.7",
+      body: null,
+      date: null,
+      errorMessage: null,
+    });
+    expect(consoleError).not.toHaveBeenCalled();
+    consoleError.mockRestore();
+  });
+
   it("keeps genuine updater failures visible", async () => {
     const error = new Error("network down");
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -225,7 +257,7 @@ describe("checkForAppUpdate", () => {
       });
       await checkForAppUpdate({
         currentVersion: "1.2.3",
-        releaseChannel: "beta",
+        releaseChannel: "nightly",
         intent: "manual",
       });
       expect(setProgressBar).toHaveBeenCalledTimes(2);

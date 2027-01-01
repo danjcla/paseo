@@ -178,13 +178,11 @@ describe("settings search index", () => {
       getSettingsDetailViewKey({ kind: "project", serverId: "a", projectId: "p2" }),
     );
     expect(
-      getSettingsDetailViewKey({ kind: "plugin", serverId: "a", pluginId: "plug", screenId: "s1" }),
-    ).not.toBe(
-      getSettingsDetailViewKey({ kind: "plugin", serverId: "a", pluginId: "plug", screenId: "s2" }),
-    );
+      getSettingsDetailViewKey({ kind: "agentProfile", serverId: "a", profileId: "p1" }),
+    ).not.toBe(getSettingsDetailViewKey({ kind: "agentProfile", serverId: "a", profileId: "p2" }));
     expect(
-      getSettingsDetailViewKey({ kind: "pluginListing", serverId: "a", listingId: "l1" }),
-    ).not.toBe(getSettingsDetailViewKey({ kind: "pluginListing", serverId: "a", listingId: "l2" }));
+      getSettingsDetailViewKey({ kind: "agentProfile", serverId: "a", profileId: null }),
+    ).not.toBe(getSettingsDetailViewKey({ kind: "agentProfile", serverId: "a", profileId: "p1" }));
   });
 
   it("declares only existing English keys and prefixes in settings-screen section lists", () => {

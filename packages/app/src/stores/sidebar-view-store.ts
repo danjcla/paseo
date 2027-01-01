@@ -79,7 +79,6 @@ interface SidebarViewStoreState {
   clearLabelFilter: () => void;
   setSearchQuery: (query: string) => void;
   clearSearchQuery: () => void;
-  reconcileLabelFilter: (labels: readonly string[]) => void;
   reconcileHostFilters: (serverIds: readonly string[]) => void;
 }
 
@@ -241,15 +240,6 @@ export const useSidebarViewStore = create<SidebarViewStoreState>()(
       clearLabelFilter: () => set({ labelFilter: emptyLabelFilter() }),
       setSearchQuery: (searchQuery) => set({ searchQuery }),
       clearSearchQuery: () => set({ searchQuery: "" }),
-      reconcileLabelFilter: (labels) =>
-        set((state) => {
-          const available = new Set(labels.map(workspaceLabelKey));
-          const next = state.labelFilter.labels.filter(
-            (label) => label === SIDEBAR_UNLABELLED_LABEL_KEY || available.has(label),
-          );
-          if (next.length === state.labelFilter.labels.length) return state;
-          return { labelFilter: { labels: next } };
-        }),
       reconcileHostFilters: (serverIds) =>
         set((state) => {
           if (state.hostFilters.length === 0) {

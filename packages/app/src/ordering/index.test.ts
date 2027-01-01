@@ -21,7 +21,7 @@ import {
 } from "@/stores/session-store";
 import { useSidebarOrderStore } from "@/stores/sidebar-order-store";
 import { sharedOrdering } from "./index";
-import { buildWorkspaceStructureProjects } from "@/projects/workspace-structure";
+import { buildWorkspaceStructure } from "@/projects/workspace-structure";
 import { composeWorkspaceStructure } from "@/stores/session-store-hooks/selectors";
 
 const host = "order-host";
@@ -271,7 +271,7 @@ test("a cold install restores shared Manual order without overriding automatic w
     },
   });
   expect([...useSessionStore.getState().sessions[host]!.workspaces.keys()]).toEqual(["a", "b"]);
-  const projects = buildWorkspaceStructureProjects({
+  const structure = buildWorkspaceStructure({
     sessions: [
       {
         serverId: host,
@@ -282,11 +282,11 @@ test("a cold install restores shared Manual order without overriding automatic w
     workspaceSort: "created",
   });
   expect(
-    composeWorkspaceStructure({ projects, projectOrder: [] }).projects[0]!.workspaceKeys,
+    composeWorkspaceStructure({ structure, projectOrder: [] }).projects[0]!.workspaceKeys,
   ).toEqual([`${host}:a`, `${host}:b`]);
   expect(
     composeWorkspaceStructure({
-      projects,
+      structure,
       projectOrder: [],
       workspaceOrderByProject: useSidebarOrderStore.getState().workspaceOrderByProject,
     }).projects[0]!.workspaceKeys,

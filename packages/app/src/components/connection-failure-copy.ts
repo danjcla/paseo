@@ -1,7 +1,4 @@
-import {
-  DaemonConnectionTestError,
-  getConnectionHelloRejection,
-} from "@/utils/test-daemon-connection";
+import { DaemonConnectionTestError } from "@/utils/test-daemon-connection";
 
 interface ConnectionFailureLabels {
   failedToConnect: (endpoint: string) => string;
@@ -11,7 +8,60 @@ interface ConnectionFailureLabels {
   hostNotFound: string;
   hostUnreachable: string;
   tlsError: string;
+  tlsShortnameError?: string;
   unableToConnect: string;
+}
+
+function extractEndpointHostname(endpoint: string): string | null {
+  try {
+    return new URL(endpoint).hostname || null;
+  } catch {
+    return null;
+  }
+}
+
+function isSingleLabelHostname(hostname: string): boolean {
+  const clean = hostname.replace(/^\[|\]$/g, "");
+  return !clean.includes(".") && !clean.includes(":") && clean.toLowerCase() !== "localhost";
+}
+
+function classifyConnectionFailureDetail(
+  endpoint: string,
+  rawLower: string,
+  labels: ConnectionFailureLabels,
+): string {
+  if (rawLower.includes("timed out")) {
+    return labels.timedOut;
+  }
+  if (
+    rawLower.includes("econnrefused") ||
+    rawLower.includes("connection refused") ||
+    rawLower.includes("err_connection_refused")
+  ) {
+    return labels.refused;
+  }
+  if (rawLower.includes("unable to resolve host") || rawLower.includes("enotfound")) {
+    return labels.hostNotFound;
+  }
+  if (
+    rawLower.includes("certificate") ||
+    rawLower.includes("certpathvalidator") ||
+    rawLower.includes("trust anchor") ||
+    rawLower.includes("tls") ||
+    rawLower.includes("ssl")
+  ) {
+    const hostname = extractEndpointHostname(endpoint);
+    return labels.tlsShortnameError && hostname && isSingleLabelHostname(hostname)
+      ? labels.tlsShortnameError
+      : labels.tlsError;
+  }
+  if (rawLower.includes("not found")) {
+    return labels.hostNotFound;
+  }
+  if (rawLower.includes("ehostunreach") || rawLower.includes("host is unreachable")) {
+    return labels.hostUnreachable;
+  }
+  return labels.unableToConnect;
 }
 
 function normalizeTransportMessage(message: string | null | undefined): string | null {
@@ -71,35 +121,7 @@ export function buildConnectionFailureCopy(input: {
   })();
 
   const rawLower = raw?.toLowerCase() ?? "";
-  let detail: string | null = null;
-
-  if (getConnectionHelloRejection(error)) {
-    detail = error instanceof Error ? error.message : raw;
-  } else if (rawLower.includes("timed out")) {
-    detail = labels.timedOut;
-  } else if (
-    rawLower.includes("econnrefused") ||
-    rawLower.includes("connection refused") ||
-    rawLower.includes("err_connection_refused")
-  ) {
-    detail = labels.refused;
-  } else if (rawLower.includes("unable to resolve host") || rawLower.includes("enotfound")) {
-    detail = labels.hostNotFound;
-  } else if (
-    rawLower.includes("certificate") ||
-    rawLower.includes("certpathvalidator") ||
-    rawLower.includes("trust anchor") ||
-    rawLower.includes("tls") ||
-    rawLower.includes("ssl")
-  ) {
-    detail = labels.tlsError;
-  } else if (rawLower.includes("not found")) {
-    detail = labels.hostNotFound;
-  } else if (rawLower.includes("ehostunreach") || rawLower.includes("host is unreachable")) {
-    detail = labels.hostUnreachable;
-  } else {
-    detail = labels.unableToConnect;
-  }
+  const detail = classifyConnectionFailureDetail(endpoint, rawLower, labels);
 
   return { title, detail, raw };
 }

@@ -1,8 +1,10 @@
+import { Command } from "commander";
 import { describe, expect, it } from "vitest";
 import { createAgentCommand } from "./index.js";
 import type { AgentProviderNotice } from "@getpaseo/protocol/agent-types";
 import {
   applyAgentChanges,
+  runUpdateCommand,
   toAgentUpdateResult,
   type AgentMetadataChanges,
   type AgentUpdateClient,
@@ -34,6 +36,20 @@ class RecordingAgentUpdateClient implements AgentUpdateClient {
     return this.thinkingNotice;
   }
 }
+
+describe("runUpdateCommand option validation", () => {
+  const daemonTarget = { kind: "endpoint" as const, host: "example.test:12345" };
+
+  it.each([
+    { options: {}, code: "NO_CHANGES_PROVIDED" },
+    { options: { thinking: "high", name: "renamed" }, code: "INVALID_OPTIONS" },
+    { options: { thinking: "high", label: ["a=1"] }, code: "INVALID_OPTIONS" },
+  ])("rejects $options with $code", async ({ options, code }) => {
+    await expect(
+      runUpdateCommand("agent-1", { ...options, daemonTarget }, new Command()),
+    ).rejects.toMatchObject({ code });
+  });
+});
 
 describe("applyAgentChanges", () => {
   it("updates an agent's thinking without issuing an empty metadata update", async () => {

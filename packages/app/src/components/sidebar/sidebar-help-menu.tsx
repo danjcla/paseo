@@ -1,7 +1,6 @@
 import { useCallback, useState } from "react";
 import { View } from "react-native";
 import Activity from "lucide-react-native/icons/activity";
-import CircleHelp from "lucide-react-native/icons/circle-question-mark";
 import Gift from "lucide-react-native/icons/gift";
 import Keyboard from "lucide-react-native/icons/keyboard";
 import { useTranslation } from "react-i18next";
@@ -28,10 +27,10 @@ import { formatVersionWithPrefix } from "@/desktop/updates/desktop-updates";
 import { resolveAppVersion } from "@/utils/app-version";
 import { formatVersionWithForkBuild, formatVersionWithOptionalForkBuild } from "@/utils/fork-build";
 import { openChangelog } from "@/changelog";
+import { openBugReport } from "@/utils/bug-report";
 import { openExternalUrl } from "@/utils/open-external-url";
 
 const DISCORD_URL = "https://discord.gg/jz8T2uahpH";
-const GITHUB_ISSUE_URL = "https://github.com/getpaseo/paseo/issues/new";
 const ThemedActivity = withUnistyles(Activity);
 const ThemedGift = withUnistyles(Gift);
 const ThemedKeyboard = withUnistyles(Keyboard);
@@ -56,6 +55,18 @@ const changelogLeadingIcon = (
   <ThemedGift size={ICON_SIZE.sm} uniProps={foregroundMutedColorMapping} />
 );
 
+/** Keeps a host's last known daemon version visible across disconnects; falls back when unknown. */
+export function resolveHostVersionHint(input: {
+  isConnected: boolean;
+  daemonVersion: string | null;
+  offlineLabel: string;
+}): string {
+  if (input.daemonVersion?.trim() || input.isConnected) {
+    return formatVersionWithPrefix(input.daemonVersion);
+  }
+  return input.offlineLabel;
+}
+
 function HostVersionHint({ host }: { host: HostProfile }) {
   const { t } = useTranslation();
   const isConnected = useHostRuntimeIsConnected(host.serverId);
@@ -65,9 +76,14 @@ function HostVersionHint({ host }: { host: HostProfile }) {
   const daemonForkBuild = useSessionStore(
     (state) => state.sessions[host.serverId]?.serverInfo?.forkBuild ?? null,
   );
+  const baseVersion = resolveHostVersionHint({
+    isConnected,
+    daemonVersion,
+    offlineLabel: t("settings.about.offline"),
+  });
   const version = isConnected
-    ? formatVersionWithOptionalForkBuild(formatVersionWithPrefix(daemonVersion), daemonForkBuild)
-    : t("settings.about.offline");
+    ? formatVersionWithOptionalForkBuild(baseVersion, daemonForkBuild)
+    : baseVersion;
 
   return (
     <DropdownMenuHint
@@ -88,7 +104,7 @@ export function SidebarHelpMenu() {
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <SidebarFooterMenuTrigger
-        icon={CircleHelp}
+        icon="help"
         label={t("sidebar.help.trigger")}
         menuOpen={open}
         testID="sidebar-help"
@@ -115,10 +131,6 @@ export function SidebarHelpMenuItems() {
 
   const openDiscord = useCallback(() => {
     void openExternalUrl(DISCORD_URL);
-  }, []);
-
-  const openGitHubIssue = useCallback(() => {
-    void openExternalUrl(GITHUB_ISSUE_URL);
   }, []);
 
   return (
@@ -159,7 +171,7 @@ export function SidebarHelpMenuItems() {
       <DropdownMenuItem
         testID="sidebar-help-github"
         leading={githubLeadingIcon}
-        onSelect={openGitHubIssue}
+        onSelect={openBugReport}
       >
         {t("sidebar.help.github")}
       </DropdownMenuItem>
