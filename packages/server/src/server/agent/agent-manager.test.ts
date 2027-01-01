@@ -4736,6 +4736,43 @@ test("gates project-resource approval by trusted workspaceId across session boun
   expect(client.launchContexts[5]?.approveProjectResources).toBe(true);
   await firstSession.session.close();
 
+  const archivedResumeId = "00000000-0000-4000-8000-000000000496";
+  await storage.upsert({
+    ...record,
+    id: archivedResumeId,
+    archivedAt: "2026-12-31T00:00:00.000Z",
+  });
+  let restoredResumed: Awaited<ReturnType<typeof manager.loadAgentFromRecord>> | undefined;
+  await manager.withAgentRestoreForSend(archivedResumeId, async () => {
+    restoredResumed = await manager.loadAgentFromRecord(archivedResumeId);
+  });
+  expect(client.launchContexts[6]?.approveProjectResources).toBe(true);
+  await restoredResumed?.session?.close();
+
+  const archivedFirstSessionId = "00000000-0000-4000-8000-000000000497";
+  await storage.upsert({
+    ...record,
+    id: archivedFirstSessionId,
+    persistence: null,
+    archivedAt: "2026-12-31T00:00:00.000Z",
+  });
+  let restoredFirstSession: Awaited<ReturnType<typeof manager.loadAgentFromRecord>> | undefined;
+  await manager.withAgentRestoreForSend(archivedFirstSessionId, async () => {
+    restoredFirstSession = await manager.loadAgentFromRecord(archivedFirstSessionId);
+  });
+  expect(client.launchContexts[7]?.approveProjectResources).toBe(true);
+  await restoredFirstSession?.session?.close();
+
+  const archivedHistoryId = "00000000-0000-4000-8000-000000000498";
+  await storage.upsert({
+    ...record,
+    id: archivedHistoryId,
+    archivedAt: "2026-12-31T00:00:00.000Z",
+  });
+  const archivedHistory = await manager.loadAgentFromRecord(archivedHistoryId, "history");
+  expect(client.launchContexts[8]?.approveProjectResources).toBeUndefined();
+  await archivedHistory.session?.close();
+
   await trusted.session.close();
   await untrusted.session.close();
   await resumed.session.close();

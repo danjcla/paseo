@@ -3182,7 +3182,7 @@ export class AgentManager {
       config,
       record.id,
       {
-        approveProjectResources: !record.archivedAt,
+        approveProjectResources: !record.archivedAt || this.hasPendingSendRestore(record.id),
         labels: record.labels,
         metadata: record.metadata,
         workspaceId: record.workspaceId,
@@ -3330,6 +3330,7 @@ export class AgentManager {
       record.id,
       {
         ...toResumeOptionsFromStored(record),
+        approveProjectResources: !record.archivedAt || this.hasPendingSendRestore(record.id),
         ...(options?.caller ? { caller: options.caller } : {}),
         ...(options?.importToken ? { importToken: options.importToken } : {}),
       },
