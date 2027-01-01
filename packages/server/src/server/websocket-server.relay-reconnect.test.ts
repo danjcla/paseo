@@ -1,3 +1,4 @@
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import { SessionDelivery } from "./session/owned-subscriptions/index.js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -24,6 +25,7 @@ import {
   TerminalStreamOpcode,
 } from "@getpaseo/protocol/terminal-stream-protocol";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+import { FrameTransport, type FrameCodec } from "@getpaseo/protocol/frame-transport";
 import { APPLICATION_SOCKET_LEASE_MS } from "./websocket/physical-socket.js";
 
 type SocketListener = (...args: unknown[]) => void;
@@ -261,6 +263,7 @@ function createServer(options?: {
   logger?: ReturnType<typeof createLogger>;
   startPaused?: boolean;
   auth?: { password: string };
+  frameCodecs?: readonly FrameCodec[];
 }) {
   const speechReadiness = options?.speechReadiness ?? null;
   const daemonConfigStore = {
@@ -296,6 +299,7 @@ function createServer(options?: {
     {
       allowedOrigins: new Set(),
       startPaused: options?.startPaused,
+      ...(options?.frameCodecs ? { frameCodecs: options.frameCodecs } : {}),
       ...serverResources,
     },
     createWorkspaceAutoNameStub(),
@@ -433,7 +437,7 @@ function createDownloadInProgressSpeechReadinessSnapshot(): SpeechReadinessSnaps
 
 function createHelloMessage(
   clientId: string,
-  options?: { capabilities?: Record<string, boolean> },
+  options?: { capabilities?: Record<string, unknown> },
 ) {
   return {
     type: "hello" as const,
@@ -478,12 +482,21 @@ async function attachDirectAndHello(params: {
   server: VoiceAssistantWebSocketServer;
   socket: MockSocket;
   clientId: string;
+  capabilities?: Record<string, unknown>;
 }) {
   await asInternals<WebSocketServerInternals>(params.server).attachSocket(
     params.socket,
     createDirectRequest(),
   );
-  params.socket.emit("message", JSON.stringify(createHelloMessage(params.clientId)));
+  params.socket.emit(
+    "message",
+    JSON.stringify(
+      createHelloMessage(
+        params.clientId,
+        params.capabilities ? { capabilities: params.capabilities } : undefined,
+      ),
+    ),
+  );
   await vi.waitFor(() => expect(params.socket.sent.length).toBeGreaterThan(0));
   const envelope = parseSentEnvelope(params.socket.sent[0]);
   expect(envelope.type).toBe("session");
@@ -752,11 +765,22 @@ describe("relay external socket reconnect behavior", () => {
     const server = createServer();
     const socket = new MockSocket();
     await attachRelayAndHello({ server, socket, clientId: "cid-stalled" });
+    const session = sessionMock.instances[0];
     socket.emit("message", JSON.stringify({ type: "ping" }));
 
     await vi.advanceTimersByTimeAsync(APPLICATION_SOCKET_LEASE_MS * 2);
 
     expect(socket.readyState).toBe(3);
+    const sentBefore = socket.sent.length;
+    const { onMessage } = session.args;
+    expect(onMessage).toBeTypeOf("function");
+    if (typeof onMessage === "function") {
+      onMessage({
+        type: "status",
+        payload: { status: "ok" },
+      });
+    }
+    expect(socket.sent.length).toBe(sentBefore);
     await server.close();
   });
 
@@ -1189,6 +1213,8 @@ describe("relay external socket reconnect behavior", () => {
     });
     expect(sessionMock.instances).toHaveLength(1);
 
+    const directSentBefore = directSocket.sent.length;
+    const relaySentBefore = relaySocket.sent.length;
     const { onMessage } = session.args;
     expect(onMessage).toBeTypeOf("function");
     if (typeof onMessage === "function") {
@@ -1198,8 +1224,8 @@ describe("relay external socket reconnect behavior", () => {
       });
     }
 
-    expect(directSocket.sent.length).toBeGreaterThan(0);
-    expect(relaySocket.sent.length).toBeGreaterThan(0);
+    expect(directSocket.sent.length).toBeGreaterThan(directSentBefore);
+    expect(relaySocket.sent.length).toBeGreaterThan(relaySentBefore);
 
     directSocket.emit("close", 1006, "");
     await vi.advanceTimersByTimeAsync(1_000);
@@ -1212,7 +1238,45 @@ describe("relay external socket reconnect behavior", () => {
     await server.close();
   });
 
-  test("evicts a half-open prior socket on same-transport session resume", async () => {
+  test("keeps two healthy same-transport sockets attached when sharing a clientId", async () => {
+    const server = createServer();
+    const clientId = "cid-same-transport-multi-tab";
+
+    const socket1 = new MockSocket();
+    await attachDirectAndHello({
+      server,
+      socket: socket1,
+      clientId,
+    });
+    const socket2 = new MockSocket();
+    await attachDirectAndHello({
+      server,
+      socket: socket2,
+      clientId,
+    });
+    expect(sessionMock.instances).toHaveLength(1);
+    expect(socket1.readyState).toBe(1);
+    expect(socket2.readyState).toBe(1);
+
+    const session = sessionMock.instances[0];
+    const socket1SentBefore = socket1.sent.length;
+    const socket2SentBefore = socket2.sent.length;
+    const { onMessage } = session.args;
+    expect(onMessage).toBeTypeOf("function");
+    if (typeof onMessage === "function") {
+      onMessage({
+        type: "status",
+        payload: { status: "ok" },
+      });
+    }
+
+    expect(socket1.sent.length).toBeGreaterThan(socket1SentBefore);
+    expect(socket2.sent.length).toBeGreaterThan(socket2SentBefore);
+
+    await server.close();
+  });
+
+  test("evicts a lease-expired half-open prior socket on session resume", async () => {
     const server = createServer();
     const clientId = "cid-same-transport-evict";
 
@@ -1224,6 +1288,10 @@ describe("relay external socket reconnect behavior", () => {
     });
     expect(sessionMock.instances).toHaveLength(1);
     const session = sessionMock.instances[0];
+
+    socket1.emit("message", JSON.stringify({ type: "ping" }));
+    await vi.advanceTimersByTimeAsync(APPLICATION_SOCKET_LEASE_MS);
+    expect(socket1.readyState).toBe(1);
 
     const socket2 = new MockSocket();
     await attachDirectAndHello({
@@ -1254,6 +1322,143 @@ describe("relay external socket reconnect behavior", () => {
 
     await server.close();
   });
+
+  test.each(["lease-expired-half-open", "already-closing"] as const)(
+    "flushes already-received inbound frames before detaching an evicted %s socket",
+    async (evictionState) => {
+      const decodeStarted = Promise.withResolvers<void>();
+      const releaseDecode = Promise.withResolvers<void>();
+      const codec: FrameCodec = {
+        id: "test-async-codec",
+        encode(input) {
+          return deflateRawSync(input);
+        },
+        async decode(input) {
+          decodeStarted.resolve();
+          await releaseDecode.promise;
+          return inflateRawSync(input);
+        },
+      };
+      const server = createServer({ frameCodecs: [codec] });
+      const clientId = `cid-evict-flush-${evictionState}`;
+      const capabilities = {
+        [CLIENT_CAPS.binaryChunkingV1]: true,
+        [CLIENT_CAPS.frameCodecs]: [codec.id],
+      };
+
+      const socket1 = new MockSocket();
+      await attachDirectAndHello({
+        server,
+        socket: socket1,
+        clientId,
+        capabilities,
+      });
+      expect(sessionMock.instances).toHaveLength(1);
+      const session = sessionMock.instances[0];
+
+      if (evictionState === "lease-expired-half-open") {
+        socket1.emit("message", JSON.stringify({ type: "ping" }));
+        await vi.advanceTimersByTimeAsync(APPLICATION_SOCKET_LEASE_MS);
+        expect(socket1.readyState).toBe(1);
+      }
+
+      const encoder = new FrameTransport({
+        frameBytes: 64 * 1024,
+        minCompressBytes: 0,
+        send(frame) {
+          socket1.emit("message", frame);
+        },
+        deliver() {},
+      });
+      encoder.enabled = true;
+      encoder.codec = codec;
+
+      const compressedRequest =
+        JSON.stringify({
+          type: "session",
+          message: {
+            type: "provider_diagnostic_request",
+            provider: "grok",
+            requestId: "req-compressed-1",
+          },
+        }) + " ".repeat(64);
+      await encoder.send(compressedRequest);
+      await decodeStarted.promise;
+
+      encoder.codec = undefined;
+      await encoder.send(
+        JSON.stringify({
+          type: "session",
+          message: {
+            type: "provider_diagnostic_request",
+            provider: "grok",
+            requestId: "req-queued-2",
+          },
+        }),
+      );
+      expect(session.handleMessage).not.toHaveBeenCalled();
+
+      if (evictionState === "already-closing") {
+        socket1.readyState = 3;
+        socket1.emit("close", 1006, "");
+        await Promise.resolve();
+      }
+
+      const socket2 = new MockSocket();
+      await attachDirectAndHello({
+        server,
+        socket: socket2,
+        clientId,
+        capabilities,
+      });
+      expect(sessionMock.instances).toHaveLength(1);
+      expect(socket1.readyState).toBe(3);
+
+      const socket1SentBefore = socket1.sent.length;
+      const socket2SentBefore = socket2.sent.length;
+      const { onMessage } = session.args;
+      expect(onMessage).toBeTypeOf("function");
+      if (typeof onMessage === "function") {
+        onMessage({
+          type: "status",
+          payload: { status: "ok" },
+        });
+      }
+      expect(socket1.sent.length).toBe(socket1SentBefore);
+      expect(socket2.sent.length).toBeGreaterThan(socket2SentBefore);
+
+      // Post-eviction wire traffic must be ignored rather than extending flush.
+      socket1.emit(
+        "message",
+        JSON.stringify({
+          type: "session",
+          message: {
+            type: "provider_diagnostic_request",
+            provider: "grok",
+            requestId: "req-after-evict",
+          },
+        }),
+      );
+
+      releaseDecode.resolve();
+      await vi.waitFor(() => expect(session.handleMessage).toHaveBeenCalledTimes(2));
+      expect(session.handleMessage.mock.calls.map((call) => call[0])).toMatchObject([
+        { requestId: "req-compressed-1" },
+        { requestId: "req-queued-2" },
+      ]);
+      await vi.waitFor(() =>
+        expect(session.clearAgentTimelineSubscription).toHaveBeenCalledWith(socket1),
+      );
+
+      if (evictionState === "lease-expired-half-open") {
+        socket1.emit("close", 1006, "");
+      }
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(session.cleanup).not.toHaveBeenCalled();
+
+      await server.close();
+    },
+  );
 
   test("evicts a closed prior socket on cross-transport session resume without close event", async () => {
     const server = createServer();

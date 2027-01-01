@@ -24788,3 +24788,90 @@ test("error attention first raised by a rename's state update is stored", async 
     attentionReason: "error",
   });
 });
+
+test("sibling-owner lookup failure does not abort live or unloaded archive cleanup and cascade", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "sibling-store-lookup-failure-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const sharedClient = Object.assign(createNativeArchiveTestClient(), {
+    nativeSessionStoreKey: () => "shared-codex-store",
+  });
+  const siblingClient = Object.assign(createNativeArchiveTestClient(), {
+    nativeSessionStoreKey: () => "shared-codex-store",
+  });
+  const manager = new AgentManager({
+    clients: { codex: sharedClient, work: siblingClient },
+    registry: storage,
+    logger,
+  });
+  manager.updateProviderRegistry({
+    providerDefinitions: {
+      codex: { enabled: true },
+      work: { enabled: true },
+    },
+    clients: { codex: sharedClient, work: siblingClient },
+  });
+  const events: AgentManagerEvent[] = [];
+  const unsubscribe = manager.subscribe(
+    (event) => {
+      events.push(event);
+    },
+    { replayState: false },
+  );
+  try {
+    const liveParent = await manager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      {},
+    );
+    const liveChild = await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+      labels: { [PARENT_AGENT_ID_LABEL]: liveParent.id },
+    });
+
+    const unloadedParent = await manager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      {},
+    );
+    const unloadedChild = await manager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      { labels: { [PARENT_AGENT_ID_LABEL]: unloadedParent.id } },
+    );
+    await manager.closeAgent(unloadedParent.id);
+    await manager.closeAgent(unloadedChild.id);
+
+    const lookupSpy = vi
+      .spyOn(storage, "listByProviderSession")
+      .mockRejectedValue(new Error("storage lookup failed"));
+
+    await expect(manager.archiveAgent(liveParent.id)).resolves.toEqual({
+      archivedAt: expect.any(String),
+    });
+    expect((await storage.get(liveParent.id))?.archivedAt).toBeTruthy();
+    expect((await storage.get(liveChild.id))?.archivedAt).toBeTruthy();
+
+    events.length = 0;
+    await expect(manager.archiveAgent(unloadedParent.id)).resolves.toEqual({
+      archivedAt: expect.any(String),
+    });
+    expect((await storage.get(unloadedParent.id))?.archivedAt).toBeTruthy();
+    expect((await storage.get(unloadedChild.id))?.archivedAt).toBeTruthy();
+    expect(
+      events.some(
+        (event) =>
+          event.type === "stored_agent_updated" &&
+          event.record.id === unloadedParent.id &&
+          event.record.archivedAt !== null,
+      ),
+    ).toBe(true);
+
+    expect(lookupSpy).toHaveBeenCalledTimes(4);
+    expect(sharedClient.archiveNativeSession).not.toHaveBeenCalled();
+    expect(siblingClient.archiveNativeSession).not.toHaveBeenCalled();
+  } finally {
+    unsubscribe();
+    await manager.flush();
+    await storage.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});

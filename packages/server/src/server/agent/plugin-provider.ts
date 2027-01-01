@@ -132,6 +132,8 @@ function firstDiagnosticLine(diagnostic: string): string {
   );
 }
 
+const DEFAULT_NATIVE_WRITE_DEADLINE_MS = 30_000;
+
 interface Deferred<Value> {
   promise: Promise<Value>;
   resolve(value: Value): void;
@@ -266,6 +268,7 @@ class ProviderRuntime {
   private unsubscribe: (() => void) | null = null;
   private readonly connectionSubscriptions = new Map<ProviderConnection, () => void>();
   private readonly retiringConnections = new WeakSet<ProviderConnection>();
+  private readonly closingConnections = new Map<ProviderConnection, Promise<void>>();
   private readonly connectionRetirements = new Map<ProviderConnection, Deferred<void>>();
   private readonly sessions = new Map<string, ProviderRuntimeSession>();
   private readonly providerSessions = new Map<string, ProviderRuntimeSession>();
@@ -289,6 +292,8 @@ class ProviderRuntime {
     private readonly runtimeSettings: ProviderRuntimeSettings | undefined,
     private readonly nativeOperations: SharedNativeOperations,
     private readonly onNativeWriteSettled?: () => void,
+    private readonly nativeWriteDeadlineMs = DEFAULT_NATIVE_WRITE_DEADLINE_MS,
+    private readonly onNativeWriteCloseError?: (error: unknown) => void,
   ) {}
 
   get hasActiveNativeWrites(): boolean {
@@ -647,11 +652,26 @@ class ProviderRuntime {
     if (existing) return existing;
     this.activeNativeWrites += 1;
     const operation = (async () => {
+      let settled = false;
+      let deadlineFired = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        deadlineFired = true;
+        void this.closeConnection(
+          connection,
+          new Error(`Provider native ${input.type} timed out`),
+        ).catch((error: unknown) => {
+          this.onNativeWriteCloseError?.(error);
+        });
+      }, this.nativeWriteDeadlineMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
       try {
         // Cancelling a caller's wait does not stop the native write.
         await this.completeOnConnection(connection, input);
       } finally {
-        if (this.isConnectionClosing(connection) || this.closed) {
+        settled = true;
+        clearTimeout(timer);
+        if (deadlineFired || this.isConnectionClosing(connection) || this.closed) {
           await this.waitForConnectionRetirement(connection);
         }
       }
@@ -692,10 +712,24 @@ class ProviderRuntime {
     if (failed) throw failed.reason;
   }
 
-  private async closeConnection(connection: ProviderConnection): Promise<void> {
-    this.beginConnectionClose(connection);
-    await connection.close();
-    if (!providerConnectionLifecycles.has(connection)) this.retireConnection(connection);
+  private closeConnection(connection: ProviderConnection, error?: Error): Promise<void> {
+    const inFlight = this.closingConnections.get(connection);
+    if (inFlight) return inFlight;
+    this.beginConnectionClose(connection, error);
+    const closing = (async () => {
+      await connection.close();
+      if (!providerConnectionLifecycles.has(connection)) {
+        this.retireConnection(connection, error);
+      }
+    })();
+    this.closingConnections.set(connection, closing);
+    const forget = () => {
+      if (this.closingConnections.get(connection) === closing) {
+        this.closingConnections.delete(connection);
+      }
+    };
+    void closing.then(forget, forget);
+    return closing;
   }
 
   isConnectionClosing(connection: ProviderConnection): boolean {
@@ -1475,7 +1509,14 @@ export class PluginAgentClientRegistry {
   private readonly nativeOperations = new Map<string, SharedNativeOperations>();
   private readonly retiringProviders = new Set<Promise<void>>();
 
-  constructor(private readonly logger: Logger) {}
+  private readonly nativeWriteDeadlineMs: number;
+
+  constructor(
+    private readonly logger: Logger,
+    options?: { nativeWriteDeadlineMs?: number },
+  ) {
+    this.nativeWriteDeadlineMs = options?.nativeWriteDeadlineMs ?? DEFAULT_NATIVE_WRITE_DEADLINE_MS;
+  }
 
   replace(registrations: readonly HostedProviderRegistration[]): void {
     const incoming = new Map<string, HostedProviderRegistration>();
@@ -1522,7 +1563,19 @@ export class PluginAgentClientRegistry {
         });
       };
       const createClient = (runtimeSettings?: ProviderRuntimeSettings) => {
-        const created = new PluginAgentClient(registration, release, runtimeSettings, shared);
+        const created = new PluginAgentClient(
+          registration,
+          release,
+          runtimeSettings,
+          shared,
+          this.nativeWriteDeadlineMs,
+          (error) => {
+            this.logger.warn(
+              { err: error, provider: id },
+              "Failed to close provider connection after native write deadline",
+            );
+          },
+        );
         clients.add(created);
         return created;
       };
@@ -1625,13 +1678,20 @@ class PluginAgentClient implements AgentClient {
     private readonly release: (client: PluginAgentClient) => void,
     runtimeSettings?: ProviderRuntimeSettings,
     nativeOperations?: SharedNativeOperations,
+    nativeWriteDeadlineMs?: number,
+    onNativeWriteCloseError?: (error: unknown) => void,
   ) {
     this.provider = registration.id;
     this.label = registration.label;
     this.catalogRefresh = registration.catalogRefresh;
     this.supportsLaunchWrap = registration.launchWrap === true;
-    this.runtime = new ProviderRuntime(registration, runtimeSettings, nativeOperations!, () =>
-      this.releaseWhenIdle(),
+    this.runtime = new ProviderRuntime(
+      registration,
+      runtimeSettings,
+      nativeOperations!,
+      () => this.releaseWhenIdle(),
+      nativeWriteDeadlineMs,
+      onNativeWriteCloseError,
     );
     if (registration.getCatalogCacheKey)
       this.getCatalogCacheKey = (options) => this.runtime.catalogCacheKey(options);

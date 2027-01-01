@@ -11599,10 +11599,10 @@ export class AgentManager {
     const client = this.clients.get(provider);
     const archive = client?.archiveNativeSession?.bind(client);
     if (!archive) return !options?.requireProvider;
-    if (await this.hasActiveSiblingStoreOwner(provider, persistence)) {
-      return true;
-    }
     try {
+      if (await this.hasActiveSiblingStoreOwner(provider, persistence)) {
+        return true;
+      }
       const key = this.nativeOperationKey(provider, persistence);
       await this.waitForPendingNativeOperation(
         this.pendingNativeRestores.get(key),

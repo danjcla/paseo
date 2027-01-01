@@ -396,6 +396,7 @@ interface WebSocketServerConfig {
   startPaused?: boolean;
   monotonicNow?: () => number;
   suspendGapDetector?: SuspendGapDetector;
+  frameCodecs?: readonly FrameCodec[];
   workspaceFileObserver: FileObserver;
   projectConfigStore: ProjectConfigStore;
   /** Holds the creation and message receipts. Close it only after `closeReceiptStores`. */
@@ -1169,6 +1170,7 @@ export class VoiceAssistantWebSocketServer {
     this.connectionLifecycle = wsConfig.startPaused === true ? "starting" : "accepting";
     this.monotonicNow = wsConfig.monotonicNow ?? (() => performance.now());
     this.suspendGapDetector = resolveSuspendGapDetector(wsConfig, this.monotonicNow);
+    this.frameCodecs = wsConfig.frameCodecs ?? [createNodeDeflateRawCodec()];
     this.serverId = serverId;
     if (typeof daemonVersion !== "string" || daemonVersion.trim().length === 0) {
       throw new MissingDaemonVersionError();
@@ -1641,10 +1643,18 @@ export class VoiceAssistantWebSocketServer {
   private startApplicationSocketLeaseInterval(): void {
     const interval = setInterval(() => {
       for (const ws of this.applicationSocketLease.listExpired()) {
-        this.closePhysicalSocket({
-          ws,
-          logMessage: "Closing physical WebSocket with expired application lease",
-        });
+        const connection = this.sessions.get(ws);
+        if (connection) {
+          this.retireSocket(connection, ws, {
+            logMessage: "Closing physical WebSocket with expired application lease",
+            releaseReason: "Application lease expired",
+          });
+        } else {
+          this.closePhysicalSocket({
+            ws,
+            logMessage: "Closing physical WebSocket with expired application lease",
+          });
+        }
       }
     }, APPLICATION_SOCKET_LEASE_CHECK_INTERVAL_MS);
     this.applicationSocketLeaseInterval = interval;
@@ -2176,8 +2186,10 @@ export class VoiceAssistantWebSocketServer {
       : undefined;
   }
 
-  private readonly frameCodecs: readonly FrameCodec[] = [createNodeDeflateRawCodec()];
+  private readonly frameCodecs: readonly FrameCodec[];
   private readonly frameSockets = new WeakMap<WebSocketLike, FrameTransport>();
+  private readonly retiringSockets = new WeakSet<WebSocketLike>();
+  private readonly socketReleases = new WeakMap<WebSocketLike, Promise<void>>();
 
   private frameSocket(ws: WebSocketLike): FrameTransport {
     let transport = this.frameSockets.get(ws);
@@ -2294,7 +2306,7 @@ export class VoiceAssistantWebSocketServer {
   }
 
   private ensureOutboundCapacity(ws: WebSocketLike, frameBytes: number): boolean {
-    if (ws.readyState !== 1) return false;
+    if (this.retiringSockets.has(ws) || ws.readyState !== 1) return false;
     if (
       physicalSocketHasCapacity(
         { bufferedAmount: this.socketBufferedAmount(ws) ?? undefined },
@@ -2987,10 +2999,18 @@ export class VoiceAssistantWebSocketServer {
     const pluginRegistration = this.pluginSockets.get(ws);
     const isCallerScopedPlugin = pluginRegistration?.kind === "caller";
 
-    const admitted = applySessionPermissionCeiling(
+    const ceilingAdmitted = applySessionPermissionCeiling(
       pending.admission,
       isCallerScopedPlugin ? undefined : message.sessionPermissions,
     );
+    const viaScope = this.liveViaSessionScope(ws);
+    const admitted =
+      viaScope !== undefined
+        ? {
+            ...ceilingAdmitted,
+            scope: intersectSessionScopes(ceilingAdmitted.scope, viaScope),
+          }
+        : ceilingAdmitted;
     pending.admission = admitted;
     pending.identity.clientId = clientId;
     if (message.appVersion) {
@@ -3075,16 +3095,16 @@ export class VoiceAssistantWebSocketServer {
     orderingDevice: ReturnType<typeof orderingDeviceFor>;
     sessionKey: string;
   }): void {
-    const {
-      ws,
-      message,
-      pending,
-      admitted: finalAdmitted,
-      pluginRegistration,
-      isCallerScopedPlugin,
-      clientId,
-      sessionKey,
-    } = params;
+    const { ws, message, pending, pluginRegistration, isCallerScopedPlugin, clientId, sessionKey } =
+      params;
+    const viaScope = this.liveViaSessionScope(ws);
+    const finalAdmitted =
+      viaScope !== undefined
+        ? {
+            ...params.admitted,
+            scope: intersectSessionScopes(params.admitted.scope, viaScope),
+          }
+        : params.admitted;
     pending.admission = finalAdmitted;
     this.clearPendingConnection(ws);
     const existing = this.findReconnectableSession(pluginRegistration, sessionKey);
@@ -3608,10 +3628,11 @@ export class VoiceAssistantWebSocketServer {
     );
     existing.session.setScope(merged.scope);
     const parentId = existing.session.getSessionId();
-    for (const candidate of this.snapshotSessionConnections()) {
-      if (isScopedPluginConnectionOf(candidate, parentId)) {
-        candidate.session.setScope(merged.scope);
+    for (const candidate of this.collectDerivedSessionConnections(parentId)) {
+      if (!isScopedPluginConnection(candidate)) {
+        candidate.pluginSessionScope = merged.scope;
       }
+      candidate.session.setScope(merged.scope);
     }
     this.scheduleSessionExpiry(existing);
     existing.authMethod = admission.authMethod ?? existing.authMethod;
@@ -3655,36 +3676,48 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  private evictSupersededSessionSockets(
-    existing: ReconnectableSessionConnection,
-    ws: WebSocketLike,
-    transport: WebSocketConnectionIdentity["transport"] | undefined,
+  private retireSocket(
+    connection: SessionConnection,
+    socket: WebSocketLike,
+    options: {
+      logMessage: string;
+      logFields?: Record<string, unknown>;
+      releaseReason: string;
+    },
   ): void {
-    for (const socket of existing.sockets) {
+    this.retiringSockets.add(socket);
+    connection.sockets.delete(socket);
+    this.closePhysicalSocket({
+      ws: socket,
+      logMessage: options.logMessage,
+      logFields: options.logFields,
+    });
+    void this.releaseSocket(socket, { reason: options.releaseReason });
+  }
+
+  private evictStaleSessionSockets(
+    existing: ReconnectableSessionConnection,
+    priorSockets: readonly WebSocketLike[],
+    ws: WebSocketLike,
+  ): void {
+    for (const socket of priorSockets) {
       this.hostLinks.get(socket)?.close("permission_denied");
       this.hostLinks.delete(socket);
       if (socket === ws) {
         continue;
       }
-      const socketTransport = this.socketIdentities.get(socket)?.transport;
-      const shouldEvict =
-        socket.readyState !== 1 || (transport !== undefined && socketTransport === transport);
-      if (!shouldEvict) {
+      const leaseExpired = this.applicationSocketLease.isExpired(socket);
+      if (socket.readyState === 1 && !leaseExpired) {
         continue;
       }
-      this.sessions.delete(socket);
-      existing.sockets.delete(socket);
-      existing.session.clearAgentTimelineSubscription(socket);
-      this.frameSockets.get(socket)?.close();
-      this.closePhysicalSocket({
-        ws: socket,
-        logMessage: "Evicting stale or superseded socket on session resume",
+      this.retireSocket(existing, socket, {
+        logMessage: "Evicting stale socket on session resume",
         logFields: {
-          reason: socket.readyState !== 1 ? "stale_socket" : "same_transport_reconnect",
+          reason: socket.readyState !== 1 ? "stale_socket" : "expired_lease",
           sessionId: existing.session.getSessionId(),
         },
+        releaseReason: "Evicted on session resume",
       });
-      this.socketIdentities.delete(socket);
     }
   }
 
@@ -3700,7 +3733,7 @@ export class VoiceAssistantWebSocketServer {
       clearTimeout(existing.externalDisconnectCleanupTimeout);
       existing.externalDisconnectCleanupTimeout = null;
     }
-    this.evictSupersededSessionSockets(existing, ws, pending.identity.transport);
+    const priorSockets = [...existing.sockets];
     this.syncResumedConnectionIdentity({ ws, existing, message, pending });
     const newAppVersion = message.appVersion ?? null;
     if (newAppVersion && newAppVersion !== existing.appVersion) {
@@ -3721,6 +3754,7 @@ export class VoiceAssistantWebSocketServer {
     existing.sockets.add(ws);
     this.sessions.set(ws, existing);
     pending.identity.sessionId = existing.session.getSessionId();
+    this.evictStaleSessionSockets(existing, priorSockets, ws);
     this.sendHelloResponse(ws, existing, message);
     this.connectedClientsNotifier.notify();
     this.emitAdmitAuditHook({
@@ -4752,29 +4786,53 @@ export class VoiceAssistantWebSocketServer {
     sessionId: string,
     scope: SessionScope | null,
   ): Promise<{ sessionId: string; updated: boolean; scope: WireSessionScope | null }> {
-    const matched = this.snapshotSessionConnections().filter(
-      (connection) =>
-        connection.session.getSessionId() === sessionId ||
-        isScopedPluginConnectionOf(connection, sessionId),
-    );
+    const all = this.snapshotSessionConnections();
+    const rootMatches = all.filter((connection) => connection.session.getSessionId() === sessionId);
+    const derived = this.collectDerivedSessionConnections(sessionId);
+    const matched = [...rootMatches, ...derived];
     this.accessService.authorizeSessionEvict(
       caller,
       this.accountsBehindSession(sessionId, matched),
     );
     const normalized = toWireSessionScope(scope ?? undefined);
+    let effectiveScope = normalized;
+    for (const root of rootMatches) {
+      if (root.viaSessionId === null) continue;
+      const parentScope = all
+        .find((candidate) => candidate.session.getSessionId() === root.viaSessionId)
+        ?.session.getScope();
+      if (parentScope !== undefined) {
+        effectiveScope = toWireSessionScope(
+          intersectSessionScopes(effectiveScope ?? undefined, parentScope),
+        );
+      }
+    }
     const hasPhones = this.notifications.accountsOfSession(sessionId).length > 0;
     for (const connection of matched) {
-      if (!isScopedPluginConnectionOf(connection, sessionId)) {
-        connection.pluginSessionScope = normalized ?? undefined;
+      if (!isScopedPluginConnection(connection)) {
+        connection.pluginSessionScope = effectiveScope ?? undefined;
+      }
+    }
+    const affectedIds = new Set([
+      sessionId,
+      ...derived.map((connection) => connection.session.getSessionId()),
+    ]);
+    for (const [pendingWs, pending] of this.pendingConnections) {
+      const viaSessionId = this.socketViaSessionIds.get(pendingWs);
+      if (viaSessionId && affectedIds.has(viaSessionId) && pending.admission) {
+        pending.admission = {
+          ...pending.admission,
+          scope: effectiveScope ?? undefined,
+        };
       }
     }
     const applied = Promise.all(
-      matched.map((connection) => connection.session.applyScope(normalized)),
+      matched.map((connection) => connection.session.applyScope(effectiveScope)),
     );
     await this.alongWithPhones(applied, () =>
-      this.notifications.setSessionScope(sessionId, normalized),
+      this.notifications.setSessionScope(sessionId, effectiveScope),
     );
-    return { sessionId, updated: matched.length > 0 || hasPhones, scope: normalized };
+    return { sessionId, updated: matched.length > 0 || hasPhones, scope: effectiveScope };
   }
 
   /** Whose logins changing a session affects. Its phones are still notified after it ends. */
@@ -4891,7 +4949,7 @@ export class VoiceAssistantWebSocketServer {
 
   private bindSocketHandlers(ws: WebSocketLike): void {
     ws.on("message", (...args: unknown[]) => {
-      if (this.handedOffTunnelSockets.has(ws)) return;
+      if (this.handedOffTunnelSockets.has(ws) || this.retiringSockets.has(ws)) return;
       const data = args[0] as Buffer | ArrayBuffer | Buffer[] | string;
       try {
         this.frameSocket(ws).receive(typeof data === "string" ? data : bufferFromWsData(data));
@@ -4928,11 +4986,17 @@ export class VoiceAssistantWebSocketServer {
    * apply, as they do uncompressed, so the session stays attached until they are delivered.
    * Responses to them stop at the closed socket.
    */
-  private async releaseSocket(ws: WebSocketLike, details: SocketDetachDetails): Promise<void> {
-    const transport = this.frameSockets.get(ws);
-    await transport?.flushInbound();
-    transport?.close();
-    await this.detachSocket(ws, details);
+  private releaseSocket(ws: WebSocketLike, details: SocketDetachDetails): Promise<void> {
+    const existing = this.socketReleases.get(ws);
+    if (existing) return existing;
+    const release = (async () => {
+      const transport = this.frameSockets.get(ws);
+      await transport?.flushInbound();
+      transport?.close();
+      await this.detachSocket(ws, details);
+    })();
+    this.socketReleases.set(ws, release);
+    return release;
   }
 
   public resolveVoiceSpeakHandler(callerAgentId: string): VoiceSpeakHandler | null {
@@ -5071,9 +5135,11 @@ export class VoiceAssistantWebSocketServer {
       connection.externalDisconnectCleanupTimeout = null;
     }
 
-    for (const socket of connection.sockets) {
-      this.sessions.delete(socket);
-      this.socketIdentities.delete(socket);
+    for (const [socket, sessionConnection] of this.sessions) {
+      if (sessionConnection === connection) {
+        this.sessions.delete(socket);
+        this.socketIdentities.delete(socket);
+      }
     }
     connection.sockets.clear();
     if (connection.lifecycle === "reconnectable") {
@@ -5420,6 +5486,20 @@ export class VoiceAssistantWebSocketServer {
     return this.pluginSockets.has(ws);
   }
 
+  private renewApplicationSocketLease(ws: WebSocketLike): void {
+    if (!this.retiringSockets.has(ws)) {
+      this.applicationSocketLease.renew(ws);
+    }
+  }
+
+  private claimApplicationSocketLease(ws: WebSocketLike): void {
+    // A plugin socket is IPC to a child this daemon already supervises, not
+    // an abandonable application socket.
+    if (!this.isAnyPluginSocket(ws) && !this.retiringSockets.has(ws)) {
+      this.applicationSocketLease.claim(ws);
+    }
+  }
+
   private handleRawMessage(
     ws: WebSocketLike,
     data: Buffer | ArrayBuffer | Buffer[] | string,
@@ -5431,7 +5511,7 @@ export class VoiceAssistantWebSocketServer {
       return;
     }
 
-    this.applicationSocketLease.renew(ws);
+    this.renewApplicationSocketLease(ws);
 
     const activeConnection = this.sessions.get(ws);
     const pendingConnection = this.pendingConnections.get(ws);
@@ -5469,11 +5549,7 @@ export class VoiceAssistantWebSocketServer {
       logSkippedInboundElements(log, message, parsedMessage.skipped);
 
       if (message.type === "ping" && activeConnection) {
-        // A plugin socket is IPC to a child this daemon already supervises, not
-        // an abandonable application socket.
-        if (!this.isAnyPluginSocket(ws)) {
-          this.applicationSocketLease.claim(ws);
-        }
+        this.claimApplicationSocketLease(ws);
         this.sendToClient(ws, { type: "pong" });
         return;
       }
@@ -5521,6 +5597,38 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  private liveViaSessionScope(ws: WebSocketLike): SessionScope | undefined {
+    const viaSessionId = this.socketViaSessionIds.get(ws);
+    if (!viaSessionId) return undefined;
+    const parent = this.snapshotSessionConnections().find(
+      (candidate) => candidate.session.getSessionId() === viaSessionId,
+    );
+    return parent?.session.getScope();
+  }
+
+  private collectDerivedSessionConnections(rootSessionId: string): SessionConnection[] {
+    const all = this.snapshotSessionConnections();
+    const seenIds = new Set<string>([rootSessionId]);
+    const derived: SessionConnection[] = [];
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const candidate of all) {
+        const candidateId = candidate.session.getSessionId();
+        if (seenIds.has(candidateId)) continue;
+        const parentId = isScopedPluginConnection(candidate)
+          ? candidate.parentSessionId
+          : candidate.viaSessionId;
+        if (parentId != null && seenIds.has(parentId)) {
+          seenIds.add(candidateId);
+          derived.push(candidate);
+          grew = true;
+        }
+      }
+    }
+    return derived;
+  }
+
   private hostLink(ws: WebSocketLike, connection: SessionConnection): DaemonLinkEndpoint {
     let link = this.hostLinks.get(ws);
     if (!link) {
@@ -5537,6 +5645,7 @@ export class VoiceAssistantWebSocketServer {
               principalId: connection.principalId,
               permissions,
               authMethod: connection.authMethod,
+              scope: connection.session.getScope(),
             },
           });
         },

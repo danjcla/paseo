@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { createTempDir, removeTempDir } from "../test-utils/temp-dir.js";
 import { request as httpRequest } from "node:http";
 import { connect } from "node:net";
@@ -2021,5 +2021,86 @@ describe("daemon accounts & admission integration", () => {
 
     await owner.close();
     link.ws.close();
+  }, 60_000);
+
+  test("preserves parent session scope on routed host sessions opened before and after set_scope", async () => {
+    const home = await createTempDir("paseo-routed-scope-");
+    const daemon = await bootDaemon();
+    const [allowedDir, outsideDir] = [join(home, "allowed"), join(home, "outside")];
+    await Promise.all([mkdir(allowedDir), mkdir(outsideDir)]);
+    await Promise.all([
+      writeFile(join(allowedDir, "ok.txt"), "ok"),
+      writeFile(join(outsideDir, "secret.txt"), "secret"),
+    ]);
+
+    const owner = makeOwnerIpcClient(
+      daemon.ownerEndpoint!,
+      resolveDaemonVersion(import.meta.url),
+      "owner",
+    );
+    await owner.connect();
+
+    const listDir = (routed: Awaited<ReturnType<typeof openRoutedChannel>>, cwd: string) =>
+      routed.rpc({
+        type: "file_explorer_request",
+        cwd,
+        path: "",
+        mode: "list",
+      });
+
+    const parent1 = await openRawWsSession({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      hello: {
+        type: "hello",
+        protocolVersion: DAEMON_PROTOCOL_VERSION,
+        clientId: "cid_scoped_parent_1",
+        clientType: "browser",
+      },
+    });
+    let parent2: Awaited<ReturnType<typeof openRawWsSession>> | undefined;
+
+    try {
+      const afterParent1 = await owner.listConnectedClients({ includeInternal: true });
+      const parent1Session = afterParent1.sessions.find((s) => !s.isCurrentSession)!;
+
+      parent2 = await openRawWsSession({
+        url: `ws://127.0.0.1:${daemon.port}/ws`,
+        hello: {
+          type: "hello",
+          protocolVersion: DAEMON_PROTOCOL_VERSION,
+          clientId: "cid_scoped_parent_2",
+          clientType: "browser",
+        },
+      });
+      const afterParent2 = await owner.listConnectedClients({ includeInternal: true });
+      const parent2Session = afterParent2.sessions.find(
+        (s) => !s.isCurrentSession && s.sessionId !== parent1Session.sessionId,
+      )!;
+
+      // Case 1: scoped parent opens routed host link after set_scope.
+      await owner.setAccessSessionScope(parent1Session.sessionId, { pathPrefixes: [allowedDir] });
+      const routedAfter = await openRoutedChannel(parent1, "ch-scoped-after", "cid_routed_after");
+      expect((await listDir(routedAfter, allowedDir)).type).toBe("file_explorer_response");
+      const deniedAfter = await listDir(routedAfter, outsideDir);
+      expect(deniedAfter.type).toBe("rpc_error");
+      expect(deniedAfter.payload.code).toBe("access_denied");
+
+      // Case 2: unrestricted parent opens routed link first, then gets restricted via set_scope.
+      const routedBefore = await openRoutedChannel(
+        parent2,
+        "ch-scoped-before",
+        "cid_routed_before",
+      );
+      expect((await listDir(routedBefore, outsideDir)).type).toBe("file_explorer_response");
+      await owner.setAccessSessionScope(parent2Session.sessionId, { pathPrefixes: [allowedDir] });
+      expect((await listDir(routedBefore, allowedDir)).type).toBe("file_explorer_response");
+      const deniedBefore = await listDir(routedBefore, outsideDir);
+      expect(deniedBefore.type).toBe("rpc_error");
+      expect(deniedBefore.payload.code).toBe("access_denied");
+    } finally {
+      parent1.ws.close();
+      parent2?.ws.close();
+      await owner.close();
+    }
   }, 60_000);
 });
