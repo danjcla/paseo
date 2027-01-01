@@ -1,3 +1,4 @@
+import { createReadStream, type ReadStream } from "node:fs";
 import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -361,5 +362,55 @@ describe("daemon web UI route module", () => {
 
     expect(res.status).toBe(200);
     expect(res.body).toBe("");
+  });
+
+  test("destroys the static file read stream when the response closes early", async () => {
+    await writeFile(path.join(distDir, "large.js"), Buffer.alloc(4 * 1024 * 1024, "a"));
+    let openedStream: ReadStream | null = null;
+    const app = express();
+    app.use(
+      createWebUiMiddleware({
+        enabled: true,
+        distDir,
+        label: "test-label",
+        logger,
+        createFileStream: (...args) => {
+          openedStream = createReadStream(...args);
+          return openedStream;
+        },
+      }),
+    );
+    const server = http.createServer(app);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      server.close();
+      throw new Error("Server did not bind to a TCP port");
+    }
+
+    try {
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: address.port,
+        path: "/large.js",
+        method: "GET",
+        headers: { host: `localhost:${address.port}` },
+      });
+      req.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code !== "ECONNRESET") throw error;
+      });
+      const responsePromise = once(req, "response") as Promise<[http.IncomingMessage]>;
+      req.end();
+      const [res] = await responsePromise;
+      res.on("error", () => undefined);
+      await once(res, "data");
+      res.destroy();
+      req.destroy();
+
+      await expect.poll(() => openedStream?.destroyed, { timeout: 10_000 }).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -161,10 +161,11 @@ export interface WebUiMiddlewareOptions {
   distDir: string | null;
   label: string;
   logger: Logger;
+  createFileStream?: typeof createReadStream;
 }
 
 export function createWebUiMiddleware(options: WebUiMiddlewareOptions): RequestHandler {
-  const { enabled, distDir, label, logger } = options;
+  const { enabled, distDir, label, logger, createFileStream: fileStreamFactory } = options;
   const childLogger = logger.child({ module: "web-ui" });
 
   if (!enabled || !distDir) {
@@ -192,7 +193,14 @@ export function createWebUiMiddleware(options: WebUiMiddlewareOptions): RequestH
       return;
     }
 
-    serveWebUiFile({ distDir, requestPath: req.path, label, req, res });
+    serveWebUiFile({
+      distDir,
+      requestPath: req.path,
+      label,
+      req,
+      res,
+      createFileStream: fileStreamFactory,
+    });
   };
 }
 
@@ -202,6 +210,7 @@ interface ServeWebUiFileOptions {
   label: string;
   req: Parameters<RequestHandler>[0];
   res: Parameters<RequestHandler>[1];
+  createFileStream?: typeof createReadStream;
 }
 
 function serveWebUiFile(options: ServeWebUiFileOptions): void {
@@ -243,12 +252,17 @@ function serveWebUiFile(options: ServeWebUiFileOptions): void {
     return;
   }
 
-  const stream = createReadStream(finalFile);
+  const stream = (options.createFileStream ?? createReadStream)(finalFile);
   stream.on("error", () => {
     if (!res.headersSent) {
       res.status(500).end();
     } else {
       res.end();
+    }
+  });
+  res.on("close", () => {
+    if (!stream.destroyed) {
+      stream.destroy();
     }
   });
   stream.pipe(res);
