@@ -37,6 +37,18 @@ export class AgentQueueNonEmptyError extends Error {
   }
 }
 
+/** Refusal thrown when a pinned send encounters a concurrent handoff redirect. */
+export class AgentHandoffScopeError extends Error {
+  readonly code = "access_denied" as const;
+  readonly resolvedAgentId: string;
+
+  constructor(resolvedAgentId: string, message?: string) {
+    super(message ?? `Agent ${resolvedAgentId} is outside this session's scope`);
+    this.name = "AgentHandoffScopeError";
+    this.resolvedAgentId = resolvedAgentId;
+  }
+}
+
 export interface HandoffLinkRecord {
   predecessorAgentId: string;
   successorAgentId: string;
@@ -60,6 +72,8 @@ export interface BindHandoffStoreInput {
   epoch: number | null;
   boundAt: string;
   successorArchived?: boolean;
+  /** Expected resolved target checked atomically against the store before binding or migrating. */
+  expectedTargetAgentId?: string;
 }
 
 export type BindHandoffStoreResult =
@@ -73,6 +87,7 @@ export type BindHandoffStoreResult =
       boundAt: string;
       idempotent: boolean;
       migratedRecords: PersistedQueuedMessage[];
+      deduplicatedIds: string[];
     }
   | {
       ok: false;
@@ -198,6 +213,8 @@ export type EnqueueStoreInput = Omit<
 > & {
   /** Insert immediately before this queued item when present, preserving its position. */
   insertBeforeId?: string;
+  /** When true, refuse redirecting away from `recipientId` if a handoff link exists. */
+  pinRecipient?: boolean;
 };
 
 export type EnqueueStoreResult =
@@ -214,7 +231,8 @@ export type EnqueueStoreResult =
       hopCount?: number;
     }
   | { status: "conflict" }
-  | { status: "full"; limit: number };
+  | { status: "full"; limit: number }
+  | { status: "redirect_forbidden"; resolvedAgentId: string };
 
 export type PromoteStoreResult =
   | {
@@ -265,7 +283,10 @@ export interface AgentMessageQueueStore {
   getHandoffLink(predecessorAgentId: string): Promise<HandoffLinkRecord | null>;
   listHandoffLinks(): Promise<HandoffLinkRecord[]>;
   resolveHandoffTarget(agentId: string): Promise<HandoffTargetResolution>;
-  migrateQueuedForBoundPredecessor(
-    predecessorAgentId: string,
-  ): Promise<{ targetAgentId: string; migratedRecords: PersistedQueuedMessage[] } | null>;
+  listPredecessorAgentIds(agentId: string): Promise<string[]>;
+  migrateQueuedForBoundPredecessor(predecessorAgentId: string): Promise<{
+    targetAgentId: string;
+    migratedRecords: PersistedQueuedMessage[];
+    deduplicatedIds: string[];
+  } | null>;
 }

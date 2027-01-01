@@ -188,8 +188,30 @@ test("same-host handoff bind advertises capability, enforces archive refusal, fo
       forwardedFromAgentId: pred.id,
       hopCount: 1,
     });
+    // Reverse retry addressed directly to succ after delivery on other (bound other -> succ) also deduplicates.
+    await client.sendMessage(other.id, "REV_DEDUP", {
+      activeTurnBehavior: "queue",
+      messageId: "mid-rev-1",
+    });
+    await expect
+      .poll(() => promptsByProviderSession.some((p) => p.text.includes("REV_DEDUP")), {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    const otherBound = await client.bindAgentHandoff({
+      predecessorAgentId: other.id,
+      successorAgentId: succ.id,
+      handoffId: "hoff-other-to-succ",
+      epoch: 1,
+    });
+    expect(otherBound.ok).toBe(true);
+    await client.sendMessage(succ.id, "REV_DEDUP", {
+      activeTurnBehavior: "queue",
+      messageId: "mid-rev-1",
+    });
     await new Promise((r) => setTimeout(r, 150));
     expect(promptsByProviderSession.filter((p) => p.text.includes("MIGRATE_ME"))).toHaveLength(1);
+    expect(promptsByProviderSession.filter((p) => p.text.includes("REV_DEDUP"))).toHaveLength(1);
 
     // Now pred can be archived cleanly without force!
     releaseBusyTurn();
@@ -261,6 +283,8 @@ test("scoped session is denied out-of-scope handoff binds and redirected sends",
     await scoped.connect();
 
     const pred = await admin.createAgent({ config: { provider: "codex", cwd: allowedDir } });
+    const mid = await admin.createAgent({ config: { provider: "codex", cwd: allowedDir } });
+    const fresh = await admin.createAgent({ config: { provider: "codex", cwd: allowedDir } });
     const succ = await admin.createAgent({ config: { provider: "codex", cwd: outsideDir } });
 
     const { sessions } = await owner.listConnectedClients({ includeInternal: true });
@@ -277,7 +301,26 @@ test("scoped session is denied out-of-scope handoff binds and redirected sends",
       }),
     ).rejects.toMatchObject({ code: "access_denied" });
 
-    // Owner/admin binds pred -> succ cleanly.
+    // Owner/admin binds mid -> succ cleanly; scoped bind pred -> mid must deny transitive target succ.
+    expect(
+      (
+        await admin.bindAgentHandoff({
+          predecessorAgentId: mid.id,
+          successorAgentId: succ.id,
+          handoffId: "hoff-mid-outside",
+          epoch: 1,
+        })
+      ).ok,
+    ).toBe(true);
+    await expect(
+      scoped.bindAgentHandoff({
+        predecessorAgentId: pred.id,
+        successorAgentId: mid.id,
+        handoffId: "hoff-transitive-denied",
+      }),
+    ).rejects.toMatchObject({ code: "access_denied" });
+
+    // Owner/admin binds pred -> succ cleanly; scoped conflict on pred -> fresh (unbound in-scope) must redact alreadyBoundTo.
     const bound = await admin.bindAgentHandoff({
       predecessorAgentId: pred.id,
       successorAgentId: succ.id,
@@ -285,6 +328,14 @@ test("scoped session is denied out-of-scope handoff binds and redirected sends",
       epoch: 1,
     });
     expect(bound.ok).toBe(true);
+    const conflict = await scoped.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: fresh.id,
+      handoffId: "hoff-conflict-redact",
+    });
+    expect(conflict).toMatchObject({ ok: false, errorCode: "HANDOFF_CONFLICT" });
+    expect(conflict.alreadyBoundTo).toBeUndefined();
+    expect(conflict.error).not.toContain(succ.id);
 
     // Redirected send to in-scope pred whose bound successor is outside scope is denied with access_denied.
     let sendError: unknown;

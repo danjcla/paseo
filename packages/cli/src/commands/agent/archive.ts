@@ -30,7 +30,10 @@ export function addArchiveOptions(cmd: Command): Command {
   return cmd
     .description("Archive an agent (soft-delete)")
     .argument("<id>", "Agent ID, prefix, or name")
-    .option("--force", "Force archive running agent (interrupts active run first)");
+    .option(
+      "--force",
+      "Archive even with queued messages or an active run (discards unbound queued messages and interrupts the run)",
+    );
 }
 
 export interface AgentArchiveOptions extends CommandOptions {
@@ -100,7 +103,7 @@ export async function archiveAgent(
         code: "AGENT_RUNNING",
         message: `Agent ${agentId.slice(0, 7)} is currently running`,
         details:
-          "Use --force to archive a running agent (it will interrupt the active run), or stop it first with: paseo agent stop. Use paseo agent delete to hard-delete it.",
+          "Use --force to archive a running agent (interrupts the active run and discards unbound queued messages), or stop it first with: paseo agent stop. Use paseo agent delete to hard-delete it.",
       };
       throw error;
     }

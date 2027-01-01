@@ -672,6 +672,7 @@ function createConformanceDeps(options?: {
     hasPending: () => false,
     sendDirect: async (direct, send) =>
       send({
+        recipientId: direct.recipientId,
         prompt: direct.prompt,
         uploadedImages: direct.uploadedImages ?? [],
         authorsByMessageId: new Map(),

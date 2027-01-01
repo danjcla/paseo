@@ -719,7 +719,11 @@ export function createHostResolver(input: {
             // The destination resolves ID prefixes, as the local tool does.
             const agent = (await client.fetchAgent(requestedId))?.agent;
             if (!agent) throw new Error(`Agent ${requestedId} not found`);
-            await client.archiveAgent(agent.id);
+            if (args.force === true) {
+              await client.archiveAgent(agent.id, { force: true });
+            } else {
+              await client.archiveAgent(agent.id);
+            }
             return result({ success: true });
           },
           async updateAgent(args) {

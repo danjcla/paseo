@@ -12,6 +12,7 @@ import { DiffSession } from "./diff/index.js";
 import pLimit from "p-limit";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import {
+  AgentHandoffScopeError,
   AgentQueueNonEmptyError,
   projectAgentMessageReceipt,
   type AgentPromptSource,
@@ -4943,6 +4944,67 @@ export class Session {
     return { ok: true, successorArchived: Boolean(storedSucc?.archivedAt) };
   }
 
+  private async resolveScopedBindExpectedTarget(
+    successorAgentId: string,
+    requestId: string,
+    emitFailure: (
+      errorCode: "HANDOFF_CONFLICT" | "HANDOFF_CYCLE" | "AGENT_NOT_FOUND" | "INVALID_HANDOFF",
+      error: string,
+      alreadyBoundTo?: string,
+    ) => void,
+  ): Promise<{ ok: true; expectedTargetAgentId?: string } | { ok: false }> {
+    if (!this.authorization.hasScope()) {
+      return { ok: true };
+    }
+    let resolution;
+    try {
+      resolution = await this.agentMessages.resolveHandoffTarget(successorAgentId);
+    } catch {
+      emitFailure(
+        "HANDOFF_CYCLE",
+        "Existing successor handoff chain contains a cycle or exceeds depth limit",
+      );
+      return { ok: false };
+    }
+    await this.scopeResolver.refresh();
+    if (!(await this.scopeResolver.allowsAgentId(resolution.resolvedAgentId))) {
+      const reason = "Resolved handoff target is outside this session's scope";
+      this.emitAccessDenied({
+        operation: "agent.handoff.bind.request",
+        requirement: SCOPE_DENIAL_REQUIREMENT,
+        reason,
+      });
+      this.emit({
+        type: "rpc_error",
+        payload: {
+          requestId,
+          requestType: "agent.handoff.bind.request",
+          error: reason,
+          code: "access_denied",
+        },
+      });
+      return { ok: false };
+    }
+    return { ok: true, expectedTargetAgentId: resolution.resolvedAgentId };
+  }
+
+  private async redactBindConflict(
+    predecessorAgentId: string,
+    error: string,
+    alreadyBoundTo: string | undefined,
+  ): Promise<{ error: string; alreadyBoundTo?: string }> {
+    if (!alreadyBoundTo || !this.authorization.hasScope()) {
+      return { error, alreadyBoundTo };
+    }
+    await this.scopeResolver.refresh();
+    if (await this.scopeResolver.allowsAgentId(alreadyBoundTo)) {
+      return { error, alreadyBoundTo };
+    }
+    return {
+      error: `Predecessor ${predecessorAgentId} is already bound to another agent`,
+    };
+  }
+
   private async handleBindAgentHandoffRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.handoff.bind.request" }>,
   ): Promise<void> {
@@ -4995,15 +5057,29 @@ export class Session {
       return;
     }
 
+    const targetScope = await this.resolveScopedBindExpectedTarget(
+      successorAgentId,
+      requestId,
+      emitFailure,
+    );
+    if (!targetScope.ok) return;
+
     const result = await this.agentMessages.bindHandoff({
       predecessorAgentId,
       successorAgentId,
       handoffId,
       epoch,
       successorArchived: agents.successorArchived,
+      ...(targetScope.expectedTargetAgentId !== undefined
+        ? { expectedTargetAgentId: targetScope.expectedTargetAgentId }
+        : {}),
     });
     if (!result.ok) {
-      emitFailure(result.errorCode, result.error, result.alreadyBoundTo);
+      const redacted =
+        result.errorCode === "HANDOFF_CONFLICT"
+          ? await this.redactBindConflict(predecessorAgentId, result.error, result.alreadyBoundTo)
+          : { error: result.error, alreadyBoundTo: result.alreadyBoundTo };
+      emitFailure(result.errorCode, redacted.error, redacted.alreadyBoundTo);
       return;
     }
 
@@ -6047,6 +6123,26 @@ export class Session {
   /**
    * Handle text message to agent (with optional image attachments)
    */
+  private async resolveScopedVoiceTarget(
+    agentId: string,
+  ): Promise<{ ok: true; agentId: string; pinRecipient: boolean } | { ok: false; error: string }> {
+    if (!this.authorization.hasScope()) {
+      return { ok: true, agentId, pinRecipient: false };
+    }
+    const handoff = await this.agentMessages.resolveHandoffTarget(agentId);
+    await this.scopeResolver.refresh();
+    if (!(await this.scopeResolver.allowsAgentId(handoff.resolvedAgentId))) {
+      const reason = "Redirected handoff target is outside this session's scope";
+      this.emitAccessDenied({
+        operation: "set_voice_mode",
+        requirement: SCOPE_DENIAL_REQUIREMENT,
+        reason,
+      });
+      return { ok: false, error: reason };
+    }
+    return { ok: true, agentId: handoff.resolvedAgentId, pinRecipient: true };
+  }
+
   private async handleSendAgentMessage(
     agentId: string,
     text: string,
@@ -6076,12 +6172,15 @@ export class Session {
     const prompt = buildAgentPrompt(promptText, images, attachments);
 
     try {
+      const scopedTarget = await this.resolveScopedVoiceTarget(agentId);
+      if (!scopedTarget.ok) return scopedTarget;
       const identity = this.promptIdentity(this.accessSession?.promptAuthor());
       await sendPromptToAgent({
         agentMessages: this.agentMessages,
         agentManager: this.agentManager,
         agentStorage: this.agentStorage,
-        agentId,
+        agentId: scopedTarget.agentId,
+        ...(scopedTarget.pinRecipient ? { pinRecipient: true } : {}),
         prompt,
         identity,
         messageId,
@@ -6093,6 +6192,15 @@ export class Session {
       });
       return { ok: true };
     } catch (error) {
+      if (error instanceof AgentHandoffScopeError) {
+        const reason = "Redirected handoff target is outside this session's scope";
+        this.emitAccessDenied({
+          operation: "set_voice_mode",
+          requirement: SCOPE_DENIAL_REQUIREMENT,
+          reason,
+        });
+        return { ok: false, error: reason };
+      }
       this.handleAgentRunError(agentId, error, "Failed to send agent message");
       return {
         ok: false,
@@ -11557,15 +11665,25 @@ export class Session {
         messageId,
         caller: identity?.caller,
       });
+      let targetAgentId = agentId;
       try {
         const sent = await this.agentMessages.sendDirect(
-          { recipientId: agentId, prompt, uploadedImages, identity, messageId, fingerprint },
-          (joined) =>
-            switchProviderAndSend({
+          {
+            recipientId: agentId,
+            prompt,
+            uploadedImages,
+            identity,
+            messageId,
+            fingerprint,
+            ...(this.authorization.hasScope() ? { pinRecipient: true } : {}),
+          },
+          (joined) => {
+            targetAgentId = joined.recipientId;
+            return switchProviderAndSend({
               agentManager: this.agentManager,
               agentStorage: this.agentStorage,
               logger: this.sessionLogger,
-              agentId,
+              agentId: joined.recipientId,
               providerSwitch,
               prompt: joined.prompt,
               uploadedImages: joined.uploadedImages,
@@ -11574,10 +11692,11 @@ export class Session {
               messageId,
               idleOnly: true,
               beforeDispatch: async () => {
-                await this.setProvisionalTitle(agentId, msg.text);
+                await this.setProvisionalTitle(joined.recipientId, msg.text);
                 await beforeDispatch();
               },
-            }),
+            });
+          },
         );
         if (sent.disposition === "queued") {
           queued = true;
@@ -11586,15 +11705,19 @@ export class Session {
         if (sent.disposition === "turn_started") {
           await waitForAgentRunStartWithTimeout(
             this.agentManager,
-            agentId,
+            targetAgentId,
             sent.started,
             this.delivery.requestSignal,
           );
         }
       } catch (error) {
-        const switched = this.agentManager.getAgent(agentId)?.provider === msg.provider;
+        const switched = this.agentManager.getAgent(targetAgentId)?.provider === msg.provider;
         if (switched && !(error instanceof AgentTurnBusyError)) {
-          this.handleAgentRunError(agentId, error, "Failed to start turn after provider switch");
+          this.handleAgentRunError(
+            targetAgentId,
+            error,
+            "Failed to start turn after provider switch",
+          );
         }
         throw error;
       }
@@ -11958,6 +12081,24 @@ export class Session {
 
   private handleSendAgentMessageError(requestId: string, agentId: string, error: unknown): void {
     if (this.delivery.requestSignal.aborted) return;
+    if (error instanceof AgentHandoffScopeError) {
+      const reason = "Redirected handoff target is outside this session's scope";
+      this.emitAccessDenied({
+        operation: "send_agent_message_request",
+        requirement: SCOPE_DENIAL_REQUIREMENT,
+        reason,
+      });
+      this.emit({
+        type: "rpc_error",
+        payload: {
+          requestId,
+          requestType: "send_agent_message_request",
+          error: reason,
+          code: "access_denied",
+        },
+      });
+      return;
+    }
     if (!(error instanceof ArchivedAgentMessageError)) {
       this.handleAgentRunError(agentId, error, "Failed to send agent message");
     }
@@ -11975,10 +12116,14 @@ export class Session {
 
     try {
       const requestedAgentId = resolved.agentId;
+      const hasScope = this.authorization.hasScope();
       const handoff = await this.resolveSendHandoffTarget(requestedAgentId, msg);
       if (!handoff) return;
       const agentId = handoff.resolvedAgentId;
-      const aliasAgentIds = handoff.chain.slice(0, -1);
+      const predecessorIds = await this.agentMessages.listPredecessorAgentIds(agentId);
+      const aliasAgentIds = Array.from(
+        new Set([...handoff.chain.slice(0, -1), ...predecessorIds]),
+      ).filter((id) => id !== agentId);
       if (msg.providerSwitch) assertCanSwitchProvider(msg);
       // An empty id names nothing, the same as no id.
       const messageId = msg.messageId || undefined;
@@ -12078,6 +12223,7 @@ export class Session {
           ...(msg.originTransport !== undefined ? { originTransport: msg.originTransport } : {}),
           sessionMode: msg.sessionMode,
           ...(msg.providerSwitch ? { providerSwitch: msg.providerSwitch } : {}),
+          ...(hasScope ? { pinRecipient: true } : {}),
           clearPendingPermissions: false,
           unarchive,
         });
@@ -12124,6 +12270,7 @@ export class Session {
           fingerprint: messageId ? fingerprintRequest(resolvedRequest) : undefined,
           activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
           sessionMode: msg.sessionMode,
+          ...(hasScope ? { pinRecipient: true } : {}),
           clearPendingPermissions: true,
           beforeDispatch,
           logger: this.sessionLogger,

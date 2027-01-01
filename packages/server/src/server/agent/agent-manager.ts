@@ -738,6 +738,7 @@ export interface AgentArchivedContext {
   title?: string | null;
   wasActive: boolean;
   hasQueuedMessageFrom?: (subscriberAgentId: string) => boolean;
+  skipClear?: boolean;
 }
 
 export type AgentArchivedCallback = (
@@ -4804,6 +4805,7 @@ export class AgentManager {
       agentId,
       undefined,
       async () => {
+        let enforceQueueGuard = false;
         if (
           !force &&
           !this.agents.get(agentId)?.internal &&
@@ -4814,6 +4816,7 @@ export class AgentManager {
             stored?.archivedAt && !this.hasPendingSendRestore(agentId),
           );
           if (!alreadyArchived) {
+            enforceQueueGuard = true;
             const guard = await this.archivedQueueBoundary.checkArchiveAllowed(agentId);
             if (!guard.allowed) {
               throw new AgentQueueNonEmptyError(agentId, guard.undeliveredCount);
@@ -4832,6 +4835,7 @@ export class AgentManager {
           return await this.archiveAgentUnlocked(agentId, undefined, {
             ...options,
             preClosure,
+            enforceQueueGuard,
           });
         } finally {
           releaseArchiveGuard?.();
@@ -4885,6 +4889,7 @@ export class AgentManager {
       actorAgentId?: string;
       caller?: DaemonCaller;
       preClosure?: PreClosureActiveState;
+      enforceQueueGuard?: boolean;
     },
   ): Promise<{ archivedAt: string }> {
     return this.withParentArchiving(agentId, () =>
@@ -4899,6 +4904,7 @@ export class AgentManager {
       actorAgentId?: string;
       caller?: DaemonCaller;
       preClosure?: PreClosureActiveState;
+      enforceQueueGuard?: boolean;
     },
   ): Promise<{ archivedAt: string }> {
     const preClosure = options?.preClosure ?? (await this.captureAndStopPendingResume(agentId));
@@ -4908,6 +4914,7 @@ export class AgentManager {
         actorAgentId: options?.actorAgentId,
         caller: options?.caller,
         preClosure,
+        enforceQueueGuard: options?.enforceQueueGuard,
       });
     }
     if (agent.internal) {
@@ -4943,6 +4950,7 @@ export class AgentManager {
       actorAgentId: options?.actorAgentId,
       caller: options?.caller,
       preClosure,
+      enforceQueueGuard: options?.enforceQueueGuard,
     });
     const { archivedAt } = archivedRecord;
     agent.updatedAt = new Date(archivedRecord.updatedAt);
@@ -4964,6 +4972,7 @@ export class AgentManager {
       actorAgentId?: string;
       caller?: DaemonCaller;
       preClosure: PreClosureActiveState;
+      enforceQueueGuard?: boolean;
     },
   ): Promise<{ archivedAt: string }> {
     // A concurrent archive or runtime close may have retired or unloaded the live entry
@@ -5067,6 +5076,30 @@ export class AgentManager {
     }
   }
 
+  private async prepareArchiveQueueBoundary(
+    agentId: string,
+    enforceQueueGuard: boolean,
+  ): Promise<{ migrationFailed: boolean }> {
+    const boundary = this.archivedQueueBoundary;
+    if (!boundary) return { migrationFailed: false };
+    if (enforceQueueGuard && boundary.checkArchiveAllowed) {
+      const guard = await boundary.checkArchiveAllowed(agentId);
+      if (!guard.allowed) {
+        throw new AgentQueueNonEmptyError(agentId, guard.undeliveredCount);
+      }
+    }
+    if (boundary.migrateBoundPending) {
+      try {
+        await boundary.migrateBoundPending(agentId);
+      } catch (error) {
+        if (enforceQueueGuard) throw error;
+        this.logger.warn({ err: error, agentId }, "Could not migrate bound predecessor's queue");
+        return { migrationFailed: true };
+      }
+    }
+    return { migrationFailed: false };
+  }
+
   private async markRecordArchived(
     record: StoredAgentRecord,
     archivedAt = new Date().toISOString(),
@@ -5074,8 +5107,13 @@ export class AgentManager {
       actorAgentId?: string;
       caller?: DaemonCaller;
       preClosure?: PreClosureActiveState;
+      enforceQueueGuard?: boolean;
     },
   ): Promise<ArchivedStoredAgentRecord> {
+    const { migrationFailed } = await this.prepareArchiveQueueBoundary(
+      record.id,
+      Boolean(options?.enforceQueueGuard),
+    );
     const preservedArchivedAt = this.hasPendingSendRestore(record.id)
       ? undefined
       : record.archivedAt;
@@ -5084,6 +5122,7 @@ export class AgentManager {
       archivedAt: preservedArchivedAt ?? archivedAt,
       updatedAt: archivedAt,
       caller: options?.caller,
+      skipPendingQueueIds: migrationFailed,
     });
 
     if (this.agents.has(record.id)) {
@@ -5097,6 +5136,7 @@ export class AgentManager {
       title: archivedRecord.title,
       wasActive: preClosure.wasActive,
       hasQueuedMessageFrom: preClosure.hasQueuedMessageFrom,
+      skipClear: migrationFailed,
     });
 
     return archivedRecord;
@@ -5104,10 +5144,17 @@ export class AgentManager {
 
   private async persistArchivedRecord(
     record: StoredAgentRecord,
-    options: { archivedAt: string; updatedAt: string; caller?: DaemonCaller },
+    options: {
+      archivedAt: string;
+      updatedAt: string;
+      caller?: DaemonCaller;
+      skipPendingQueueIds?: boolean;
+    },
   ): Promise<ArchivedStoredAgentRecord> {
     const wasRestoring = this.hasPendingSendRestore(record.id);
-    const pendingIds = this.archivedQueueBoundary?.pendingIds(record.id);
+    const pendingIds = options.skipPendingQueueIds
+      ? undefined
+      : this.archivedQueueBoundary?.pendingIds(record.id);
     let wasAlreadyArchived = Boolean(record.archivedAt);
     let archivedRecord = (await this.mutateStoredAgentRecord(record.id, (current) => {
       wasAlreadyArchived = Boolean(current.archivedAt);
@@ -5139,45 +5186,55 @@ export class AgentManager {
     return archivedRecord;
   }
 
-  private async fireAgentArchived(agentId: string, context?: AgentArchivedContext): Promise<void> {
+  private async clearArchivedQueueBoundary(
+    agentId: string,
+    context?: AgentArchivedContext,
+  ): Promise<void> {
     const boundary = this.archivedQueueBoundary;
-    if (boundary) {
-      if (boundary.migrateBoundPending) {
-        try {
-          await boundary.migrateBoundPending(agentId);
-        } catch (error) {
-          this.logger.warn({ err: error, agentId }, "Could not migrate bound predecessor's queue");
-        }
-      }
-      let cleared = false;
-      let unclearedIds: readonly string[] = [];
+    if (!boundary || context?.skipClear) {
+      return;
+    }
+    if (boundary.migrateBoundPending) {
       try {
-        const result = await boundary.clearArchived(
-          agentId,
-          context?.actorAgentId || context?.title !== undefined
-            ? {
-                ...(context?.actorAgentId ? { actorAgentId: context.actorAgentId } : {}),
-                ...(context?.title !== undefined ? { recipientTitle: context.title } : {}),
-              }
-            : undefined,
-        );
-        cleared = result.cleared;
-        if (!result.cleared) unclearedIds = result.unclearedIds;
+        await boundary.migrateBoundPending(agentId);
       } catch (error) {
-        this.logger.warn({ err: error, agentId }, "Could not clear archived agent's queue");
-      }
-      if (this.registry) {
-        try {
-          if (cleared) {
-            await this.registry.setArchivedQueueIds(agentId, undefined);
-          } else if (unclearedIds.length) {
-            await this.registry.setArchivedQueueIds(agentId, unclearedIds, { mode: "merge" });
-          }
-        } catch (error) {
-          this.logger.warn({ err: error, agentId }, "Could not persist archived queue ids");
-        }
+        this.logger.warn(
+          { err: error, agentId },
+          "Could not migrate bound predecessor's queue; preserving durable queue rows",
+        );
+        return;
       }
     }
+    let cleared = false;
+    let unclearedIds: readonly string[] = [];
+    try {
+      const options =
+        context?.actorAgentId || context?.title !== undefined
+          ? {
+              ...(context?.actorAgentId ? { actorAgentId: context.actorAgentId } : {}),
+              ...(context?.title !== undefined ? { recipientTitle: context.title } : {}),
+            }
+          : undefined;
+      const result = await boundary.clearArchived(agentId, options);
+      cleared = result.cleared;
+      if (!result.cleared) unclearedIds = result.unclearedIds;
+    } catch (error) {
+      this.logger.warn({ err: error, agentId }, "Could not clear archived agent's queue");
+    }
+    if (!this.registry) return;
+    try {
+      if (cleared) {
+        await this.registry.setArchivedQueueIds(agentId, undefined);
+      } else if (unclearedIds.length) {
+        await this.registry.setArchivedQueueIds(agentId, unclearedIds, { mode: "merge" });
+      }
+    } catch (error) {
+      this.logger.warn({ err: error, agentId }, "Could not persist archived queue ids");
+    }
+  }
+
+  private async fireAgentArchived(agentId: string, context?: AgentArchivedContext): Promise<void> {
+    await this.clearArchivedQueueBoundary(agentId, context);
     const callback = this.onAgentArchived;
     if (!callback) {
       return;
@@ -5963,6 +6020,7 @@ export class AgentManager {
       actorAgentId?: string;
       caller?: DaemonCaller;
       preClosure?: PreClosureActiveState;
+      enforceQueueGuard?: boolean;
     },
   ): Promise<StoredAgentRecord> {
     return this.withParentArchiving(agentId, () =>
@@ -5977,6 +6035,7 @@ export class AgentManager {
       actorAgentId?: string;
       caller?: DaemonCaller;
       preClosure?: PreClosureActiveState;
+      enforceQueueGuard?: boolean;
     },
   ): Promise<StoredAgentRecord> {
     const preClosure = options?.preClosure ?? (await this.captureAndStopPendingResume(agentId));
@@ -5995,11 +6054,16 @@ export class AgentManager {
       throw new Error(`Agent not found: ${agentId}`);
     }
 
+    const { migrationFailed } = await this.prepareArchiveQueueBoundary(
+      agentId,
+      Boolean(options?.enforceQueueGuard),
+    );
     // Archiving is the agent's latest change, as markRecordArchived records it for a loaded agent.
     const archivedRecord = await this.persistArchivedRecord(record, {
       archivedAt,
       updatedAt: archivedAt,
       caller: options?.caller,
+      skipPendingQueueIds: migrationFailed,
     });
     const nextRecord = await this.reconcilePendingNativeRestoreUnlocked(archivedRecord);
 
@@ -6013,6 +6077,7 @@ export class AgentManager {
       title: nextRecord.title,
       wasActive: preClosure.wasActive,
       hasQueuedMessageFrom: preClosure.hasQueuedMessageFrom,
+      skipClear: migrationFailed,
     });
     await this.cascadeArchiveChildren(archivedRecord, options?.caller);
 

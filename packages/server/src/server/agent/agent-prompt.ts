@@ -483,6 +483,8 @@ export interface SendDirectPromptParams extends Omit<SendPromptToAgentParams, "c
   fingerprint?: string;
   /** Resumes a turn the daemon's restart cut off, so queued messages stay behind it. */
   resumesTurn?: boolean;
+  /** When true, refuse redirecting away from `agentId` if a handoff link exists. */
+  pinRecipient?: boolean;
 }
 
 export type SendDirectPromptResult = DirectSendResult<PromptDispatchResult>;
@@ -610,7 +612,16 @@ async function resolvePromptSource(
 export async function sendPromptToAgent(
   params: SendDirectPromptParams,
 ): Promise<SendDirectPromptResult> {
-  const { agentMessages, source, identity, messageId, fingerprint, resumesTurn, ...send } = params;
+  const {
+    agentMessages,
+    source,
+    identity,
+    messageId,
+    fingerprint,
+    resumesTurn,
+    pinRecipient,
+    ...send
+  } = params;
   return agentMessages.sendDirect(
     {
       recipientId: params.agentId,
@@ -621,12 +632,14 @@ export async function sendPromptToAgent(
       messageId,
       sessionMode: params.sessionMode,
       fingerprint,
+      ...(pinRecipient ? { pinRecipient: true } : {}),
       unarchive: params.unarchive,
       resumesTurn,
     },
     (joined) =>
       sendPreparedPromptToAgent({
         ...send,
+        agentId: joined.recipientId,
         prompt: joined.prompt,
         uploadedImages: joined.uploadedImages,
         ...(joined.authorsByMessageId.size > 0

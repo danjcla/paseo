@@ -69,6 +69,7 @@ function makeInput(overrides: Partial<EnqueueStoreInput> = {}): EnqueueStoreInpu
     urgency: overrides.urgency === undefined ? null : overrides.urgency,
     held: overrides.held ?? false,
     ...(overrides.fingerprint !== undefined ? { fingerprint: overrides.fingerprint } : {}),
+    ...(overrides.pinRecipient !== undefined ? { pinRecipient: overrides.pinRecipient } : {}),
   };
 }
 
@@ -949,6 +950,64 @@ describe.each(adapters)("AgentMessageQueueStore contract ($name)", (adapter) => 
       boundAt: "2027-01-01T00:00:00.000Z",
     });
     expect(tooDeep).toMatchObject({ ok: false, errorCode: "HANDOFF_CYCLE" });
+  });
+
+  test("returns deduplicatedIds, checks expectedTargetAgentId atomically, enforces pinRecipient, and lists reverse predecessors", async () => {
+    const { store } = await adapter.create();
+    await store.enqueue(makeInput({ recipientId: "pred", id: "dup-1", fingerprint: "fp-same" }));
+    await store.enqueue(makeInput({ recipientId: "succ", id: "dup-1", fingerprint: "fp-same" }));
+    await store.enqueue(makeInput({ recipientId: "pred", id: "move-1", fingerprint: "fp-move" }));
+
+    const bound = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      handoffId: "h-dedup",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:00.000Z",
+      expectedTargetAgentId: "wrong-target",
+    });
+    expect(bound).toMatchObject({ ok: false, errorCode: "HANDOFF_CONFLICT" });
+    expect(await store.getHandoffLink("pred")).toBeNull();
+    expect((await store.listByRecipient("pred")).map((row) => row.id)).toEqual(["dup-1", "move-1"]);
+
+    const okBound = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      handoffId: "h-dedup",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:00.000Z",
+      expectedTargetAgentId: "succ",
+    });
+    expect(okBound).toMatchObject({
+      ok: true,
+      targetAgentId: "succ",
+      deduplicatedIds: ["dup-1"],
+    });
+    if (okBound.ok) {
+      expect(okBound.migratedRecords.map((row) => row.id)).toEqual(["move-1"]);
+    }
+
+    const pinned = await store.enqueue(
+      makeInput({ recipientId: "pred", id: "pinned-1", pinRecipient: true }),
+    );
+    expect(pinned).toEqual({ status: "redirect_forbidden", resolvedAgentId: "succ" });
+    expect((await store.listByRecipient("succ")).some((row) => row.id === "pinned-1")).toBe(false);
+
+    await store.bindHandoff({
+      predecessorAgentId: "root",
+      successorAgentId: "pred",
+      handoffId: "h-root",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:01.000Z",
+    });
+    await store.bindHandoff({
+      predecessorAgentId: "side",
+      successorAgentId: "succ",
+      handoffId: "h-side",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:02.000Z",
+    });
+    expect((await store.listPredecessorAgentIds("succ")).sort()).toEqual(["pred", "root", "side"]);
   });
 });
 

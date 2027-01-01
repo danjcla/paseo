@@ -409,18 +409,39 @@ function hasMigrationFingerprintConflict(
   return false;
 }
 
+function listPredecessorAgentIdsInTx(sql: ReadSql, agentId: string): string[] {
+  const queue: Array<{ id: string; depth: number }> = [{ id: agentId, depth: 0 }];
+  const seen = new Set<string>([agentId]);
+  const predecessors: string[] = [];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (current.depth >= MAX_HANDOFF_HOPS) continue;
+    const rows = sql.all<{ predecessor_agent_id: string }>(
+      "SELECT predecessor_agent_id FROM agent_handoff_links WHERE successor_agent_id = ?",
+      current.id,
+    );
+    for (const row of rows) {
+      if (seen.has(row.predecessor_agent_id)) continue;
+      seen.add(row.predecessor_agent_id);
+      predecessors.push(row.predecessor_agent_id);
+      queue.push({ id: row.predecessor_agent_id, depth: current.depth + 1 });
+    }
+  }
+  return predecessors;
+}
+
 function migrateQueuedItemsInTx(
   sql: WriteSql,
   predecessorAgentId: string,
   targetAgentId: string,
-): PersistedQueuedMessage[] {
-  if (predecessorAgentId === targetAgentId) return [];
+): { migratedRecords: PersistedQueuedMessage[]; deduplicatedIds: string[] } {
+  if (predecessorAgentId === targetAgentId) return { migratedRecords: [], deduplicatedIds: [] };
   const rows = sql.all<QueueItemRow>(
     `SELECT ${ITEM_COLUMNS} FROM agent_message_queue_items ` +
       "WHERE recipient_id = ? AND state = 'queued' ORDER BY seq ASC",
     predecessorAgentId,
   );
-  if (rows.length === 0) return [];
+  if (rows.length === 0) return { migratedRecords: [], deduplicatedIds: [] };
 
   const targetMeta = sql.get<{ next_seq: number }>(
     "SELECT next_seq FROM agent_message_queue_recipients WHERE recipient_id = ?",
@@ -435,6 +456,7 @@ function migrateQueuedItemsInTx(
   );
 
   const migratedRecords: PersistedQueuedMessage[] = [];
+  const deduplicatedIds: string[] = [];
   for (const row of rows) {
     const existingOnTarget = sql.get<{ fingerprint_json: string | null }>(
       "SELECT fingerprint_json FROM agent_message_queue_items WHERE recipient_id = ? AND id_json = ?",
@@ -450,6 +472,7 @@ function migrateQueuedItemsInTx(
         predecessorAgentId,
         row.id_json,
       );
+      deduplicatedIds.push(decodeText(row.id_json));
       continue;
     }
     const seq = nextSeq;
@@ -473,7 +496,7 @@ function migrateQueuedItemsInTx(
     nextSeq,
     targetAgentId,
   );
-  return migratedRecords;
+  return { migratedRecords, deduplicatedIds };
 }
 
 function bindHandoffInTransaction(
@@ -482,8 +505,15 @@ function bindHandoffInTransaction(
 ): BindHandoffStoreResult {
   const validationError = validateBindHandoffInput(input);
   if (validationError) return validationError;
-  const { predecessorAgentId, successorAgentId, handoffId, epoch, boundAt, successorArchived } =
-    input;
+  const {
+    predecessorAgentId,
+    successorAgentId,
+    handoffId,
+    epoch,
+    boundAt,
+    successorArchived,
+    expectedTargetAgentId,
+  } = input;
 
   const existingRow = sql.get<HandoffLinkRow>(
     "SELECT predecessor_agent_id, successor_agent_id, handoff_id, epoch, bound_at " +
@@ -506,6 +536,16 @@ function bindHandoffInTransaction(
     }
     const targetResolution = resolveHandoffTargetInTx(sql, existing.successorAgentId);
     if (
+      expectedTargetAgentId !== undefined &&
+      targetResolution.resolvedAgentId !== expectedTargetAgentId
+    ) {
+      return {
+        ok: false,
+        errorCode: "HANDOFF_CONFLICT",
+        error: "Resolved handoff target changed concurrently",
+      };
+    }
+    if (
       hasMigrationFingerprintConflict(sql, predecessorAgentId, targetResolution.resolvedAgentId)
     ) {
       return {
@@ -514,7 +554,7 @@ function bindHandoffInTransaction(
         error: "Queued message fingerprint conflict on successor",
       };
     }
-    const migratedRecords = migrateQueuedItemsInTx(
+    const { migratedRecords, deduplicatedIds } = migrateQueuedItemsInTx(
       sql,
       predecessorAgentId,
       targetResolution.resolvedAgentId,
@@ -529,6 +569,7 @@ function bindHandoffInTransaction(
       boundAt: existing.boundAt,
       idempotent: true,
       migratedRecords,
+      deduplicatedIds,
     };
   }
 
@@ -567,6 +608,13 @@ function bindHandoffInTransaction(
   }
 
   const targetAgentId = outgoingResolution.resolvedAgentId;
+  if (expectedTargetAgentId !== undefined && targetAgentId !== expectedTargetAgentId) {
+    return {
+      ok: false,
+      errorCode: "HANDOFF_CONFLICT",
+      error: "Resolved handoff target changed concurrently",
+    };
+  }
   if (hasMigrationFingerprintConflict(sql, predecessorAgentId, targetAgentId)) {
     return {
       ok: false,
@@ -585,7 +633,11 @@ function bindHandoffInTransaction(
     epoch,
     boundAt,
   );
-  const migratedRecords = migrateQueuedItemsInTx(sql, predecessorAgentId, targetAgentId);
+  const { migratedRecords, deduplicatedIds } = migrateQueuedItemsInTx(
+    sql,
+    predecessorAgentId,
+    targetAgentId,
+  );
   return {
     ok: true,
     predecessorAgentId,
@@ -596,6 +648,7 @@ function bindHandoffInTransaction(
     boundAt,
     idempotent: false,
     migratedRecords,
+    deduplicatedIds,
   };
 }
 
@@ -606,6 +659,9 @@ function enqueueInTransaction(input: {
   const { sql, message } = input;
   const resolved = resolveHandoffTargetInTx(sql, message.recipientId);
   const effectiveRecipientId = resolved.resolvedAgentId;
+  if (message.pinRecipient === true && effectiveRecipientId !== message.recipientId) {
+    return { status: "redirect_forbidden", resolvedAgentId: effectiveRecipientId };
+  }
   const forwarding =
     resolved.hopCount > 0
       ? { forwardedFromAgentId: message.recipientId, hopCount: resolved.hopCount }
@@ -943,9 +999,15 @@ export function createSqliteAgentMessageQueueStore(
       return database.read((sql) => resolveHandoffTargetInTx(sql, agentId));
     },
 
-    async migrateQueuedForBoundPredecessor(
-      predecessorAgentId: string,
-    ): Promise<{ targetAgentId: string; migratedRecords: PersistedQueuedMessage[] } | null> {
+    async listPredecessorAgentIds(agentId: string): Promise<string[]> {
+      return database.read((sql) => listPredecessorAgentIdsInTx(sql, agentId));
+    },
+
+    async migrateQueuedForBoundPredecessor(predecessorAgentId: string): Promise<{
+      targetAgentId: string;
+      migratedRecords: PersistedQueuedMessage[];
+      deduplicatedIds: string[];
+    } | null> {
       assertValidRecipientId(predecessorAgentId);
       return database.write((sql) => {
         const resolved = resolveHandoffTargetInTx(sql, predecessorAgentId);
@@ -955,12 +1017,12 @@ export function createSqliteAgentMessageQueueStore(
         if (hasMigrationFingerprintConflict(sql, predecessorAgentId, resolved.resolvedAgentId)) {
           throw new Error("handoff_migration_fingerprint_conflict");
         }
-        const migratedRecords = migrateQueuedItemsInTx(
+        const { migratedRecords, deduplicatedIds } = migrateQueuedItemsInTx(
           sql,
           predecessorAgentId,
           resolved.resolvedAgentId,
         );
-        return { targetAgentId: resolved.resolvedAgentId, migratedRecords };
+        return { targetAgentId: resolved.resolvedAgentId, migratedRecords, deduplicatedIds };
       });
     },
   };

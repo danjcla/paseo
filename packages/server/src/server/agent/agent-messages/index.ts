@@ -25,6 +25,7 @@ export {
 } from "./delivery.js";
 export type { AgentMessageBehavior } from "./guidance.js";
 export {
+  AgentHandoffScopeError,
   AgentQueueNonEmptyError,
   MAX_AGENT_QUEUE_DEPTH,
   MAX_HANDOFF_HOPS,

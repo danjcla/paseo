@@ -13963,6 +13963,68 @@ test("startup purge cleanup removes only confirmed purged IDs and never wipes a 
   expect((await storage.get(agent.id))?.archivedQueueIds).toEqual(["m-new-failed"]);
 });
 
+test("failed migrateBoundPending never clears predecessor queue and non-forced archive re-checks guard before persisting", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-handoff-migration-fail-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient() },
+    registry: storage,
+    logger,
+  });
+
+  let clearCalls = 0;
+  let guardChecks = 0;
+  let failMigration = true;
+  let blockSecondCheck = false;
+  manager.setArchivedQueueBoundary({
+    pendingIds: () => ["m-bound"],
+    checkArchiveAllowed: async () => {
+      guardChecks += 1;
+      if (blockSecondCheck && guardChecks >= 2) {
+        return { allowed: false, undeliveredCount: 1 };
+      }
+      return { allowed: true };
+    },
+    migrateBoundPending: async () => {
+      if (failMigration) throw new Error("migration_boom");
+    },
+    clearArchived: async () => {
+      clearCalls += 1;
+      return { cleared: true };
+    },
+  });
+
+  const agent = await manager.createAgent(
+    { provider: "codex", cwd: workdir, title: "Bound Pred" },
+    undefined,
+    { workspaceId: undefined },
+  );
+
+  // Non-forced archive throws before archiving or clearing when migration fails.
+  await expect(manager.archiveAgentForClient(agent.id)).rejects.toThrow("migration_boom");
+  expect((await storage.get(agent.id))?.archivedAt).toBeUndefined();
+  expect((await storage.get(agent.id))?.archivedQueueIds).toBeUndefined();
+  expect(clearCalls).toBe(0);
+
+  // Forced archive preserves durable rows and avoids stamping new archivedQueueIds when migration fails.
+  await manager.archiveAgentForClient(agent.id, { force: true });
+  expect((await storage.get(agent.id))?.archivedAt).toBeTruthy();
+  expect((await storage.get(agent.id))?.archivedQueueIds).toBeUndefined();
+  expect(clearCalls).toBe(0);
+
+  // Non-forced archive re-checks the queue guard right before persisting archivedAt.
+  await manager.unarchiveSnapshot(agent.id);
+  failMigration = false;
+  guardChecks = 0;
+  blockSecondCheck = true;
+  await expect(manager.archiveAgentForClient(agent.id)).rejects.toMatchObject({
+    code: "AGENT_QUEUE_NONEMPTY",
+    undeliveredCount: 1,
+  });
+  expect((await storage.get(agent.id))?.archivedAt).toBeNull();
+  expect(clearCalls).toBe(0);
+});
+
 test("native archive and restore release the loaded session writer", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-native-archive-writer-"));
   class WriterClient extends NativeArchiveRecordingClient {

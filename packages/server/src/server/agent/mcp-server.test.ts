@@ -10802,13 +10802,13 @@ describe("same-host handoff forwarding and archive queue guard MCP tools", () =>
     const { createTempDir } = await import("../../test-utils/temp-dir.js");
     const workdir = await createTempDir("mcp-handoff-forward-");
     const storage = new AgentStorage(join(workdir, "agents"), logger);
-    const predClient = new HeldTurnAgentClient("codex", true);
     const succClient = new HeldTurnAgentClient("codex", true);
     const manager = new AgentManager({
       clients: { codex: succClient },
       registry: storage,
       logger,
     });
+    const streamSpy = vi.spyOn(manager, "streamAgent");
     const callerId = "11111111-1111-4111-8111-000000000010";
     const predId = "22222222-2222-4222-8222-000000000020";
     const succId = "33333333-3333-4333-8333-000000000030";
@@ -10852,9 +10852,9 @@ describe("same-host handoff forwarding and archive queue guard MCP tools", () =>
         hopCount: 1,
       });
       await delivery.waitForDispatch(succId, new AbortController().signal);
+      expect(streamSpy.mock.calls.map((call) => call[0])).toEqual([succId]);
       const allPrompts = succClient.sessions.flatMap((session) => session.prompts);
       expect(allPrompts.some((prompt) => prompt.includes("FORWARDED_VIA_MCP"))).toBe(true);
-      expect(predClient.sessions).toHaveLength(0);
     } finally {
       await mcp?.close();
       await removeAgentStateDir(manager, storage, workdir);
