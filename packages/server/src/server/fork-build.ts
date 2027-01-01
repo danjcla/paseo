@@ -1,4 +1,4 @@
-export const DAEMON_FORK_BUILD = "djbclark fork 15";
+export const DAEMON_FORK_BUILD = "djbclark fork 16";
 
 export function formatDaemonVersionWithForkBuild(daemonVersion: string | undefined): string {
   const trimmed = daemonVersion?.trim();
