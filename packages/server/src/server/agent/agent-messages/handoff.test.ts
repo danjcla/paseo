@@ -1819,18 +1819,27 @@ test("deferred hand-back retries across terminal drift during status read and st
   let gateStatusB = false;
   let aBusy = false;
   let aFailOnce = true;
+  let cStatus: "active" | "archived" = "active";
+  let notifyState: ((agentId: string) => void) | undefined;
   const dispatchesA = { a: 0, b: 0, c: 0 };
   const cIdsA: string[] = [];
   const deliveryA = createAgentMessageDelivery({
     store: storeA,
     paseoHome: homeA,
     isRunning: () => aBusy,
+    subscribe: (notify) => {
+      notifyState = notify;
+      return () => {
+        notifyState = undefined;
+      };
+    },
     recipientStatus: async (id) => {
       if (id === "drift-b" && gateStatusB) {
         gateStatusB = false;
         statusBEntered();
         await statusBGate;
       }
+      if (id === "drift-c") return { status: cStatus };
       return { status: "active" };
     },
     schedule: (_ms, cb) => {
@@ -1899,10 +1908,17 @@ test("deferred hand-back retries across terminal drift during status read and st
   await new Promise((r) => setTimeout(r, 25));
   expect(dispatchesA).toEqual({ a: 1, b: 0, c: 0 });
   expect((await storeA.listByRecipient("drift-a")).map((r) => r.id)).toEqual(["m-drift-status"]);
+  // Complete archive of drift-c under the fence, then release fence: no dispatch while archived.
+  cStatus = "archived";
   releaseFenceC();
+  await new Promise((r) => setTimeout(r, 30));
+  expect(dispatchesA).toEqual({ a: 1, b: 0, c: 0 });
+  expect((await storeA.listByRecipient("drift-a")).map((r) => r.id)).toEqual(["m-drift-status"]);
+  // Unarchive drift-c via state event without any bind retry: deferred row wakes and migrates.
+  cStatus = "active";
+  notifyState?.("drift-c");
   await expect.poll(() => cIdsA.includes("m-drift-status"), { timeout: 5_000 }).toBe(true);
-  expect(dispatchesA.a).toBe(1);
-  expect(dispatchesA.b).toBe(0);
+  expect(dispatchesA).toEqual({ a: 1, b: 0, c: 1 });
   expect(await storeA.listByRecipient("drift-a")).toEqual([]);
   await deliveryA.close();
 

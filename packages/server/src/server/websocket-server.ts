@@ -1254,6 +1254,10 @@ export class VoiceAssistantWebSocketServer {
               notify(event.agent.id);
               return;
             }
+            if (event.type === "stored_agent_updated" && !event.record.archivedAt) {
+              notify(event.record.id);
+              return;
+            }
             if (
               event.type === "agent_stream" &&
               event.event.type === "timeline" &&

@@ -797,3 +797,131 @@ test("bindAgentHandoff rejects binding through an active intermediate to an arch
     await daemon?.close();
   }
 }, 45_000);
+
+test("unarchiving a closed terminal wakes deferred bound predecessor migration without bind retry", async () => {
+  const cwd = await createTempDir("agent-handoff-unarchive-wake-");
+  const receivedPrompts: Array<{ text: string; sessionId: string }> = [];
+  let releasePredBusy!: () => void;
+  const predBusyGate = new Promise<void>((resolve) => {
+    releasePredBusy = resolve;
+  });
+  let predBusyStarted!: () => void;
+  const busyStarted = new Promise<void>((resolve) => {
+    predBusyStarted = resolve;
+  });
+  let releaseDeferGate!: () => void;
+  const deferGate = new Promise<void>((resolve) => {
+    releaseDeferGate = resolve;
+  });
+  let deferEntered!: () => void;
+  const enteredDefer = new Promise<void>((resolve) => {
+    deferEntered = resolve;
+  });
+
+  let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+  let client: DaemonClient | undefined;
+  try {
+    daemon = await createTestPaseoDaemon({
+      paseoHomeRoot: path.join(cwd, "home"),
+      workDir: path.join(cwd, "static"),
+      cleanup: false,
+      pluginsEnabled: false,
+      agentClients: {
+        codex: createTestAgentClient("codex", {
+          onStartTurn(prompt, ctx) {
+            const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+            receivedPrompts.push({ text, sessionId: ctx.sessionId });
+          },
+          async beforeTurnComplete(prompt) {
+            const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+            if (text.includes("HOLD_PRED_BUSY")) {
+              predBusyStarted();
+              await predBusyGate;
+            }
+          },
+        }),
+      },
+    });
+    client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    await client.connect();
+
+    const pred = await client.createAgent({ config: { provider: "codex", cwd } });
+    const term = await client.createAgent({ config: { provider: "codex", cwd } });
+    const agentManager = daemon.daemon.agentManager;
+    const origStream = agentManager.streamAgent.bind(agentManager);
+    let interceptedOnce = false;
+    const streamSpy = vi
+      .spyOn(agentManager, "streamAgent")
+      .mockImplementation((agentId, prompt, options, promptStart) => {
+        const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+        if (!interceptedOnce && agentId === pred.id && text.includes("DEFER_UNARCHIVE")) {
+          interceptedOnce = true;
+          const failOnce: ReturnType<typeof origStream> = {
+            [Symbol.asyncIterator]() {
+              return failOnce;
+            },
+            async next() {
+              deferEntered();
+              await deferGate;
+              throw new Error("transient pred fail");
+            },
+            async return(value) {
+              return { done: true, value };
+            },
+            async throw(err) {
+              throw err;
+            },
+            async [Symbol.asyncDispose]() {},
+          };
+          return failOnce;
+        }
+        return origStream(agentId, prompt, options, promptStart);
+      });
+
+    await client.sendMessage(pred.id, "HOLD_PRED_BUSY");
+    await busyStarted;
+    await client.sendMessage(pred.id, "DEFER_UNARCHIVE", { activeTurnBehavior: "queue" });
+    releasePredBusy();
+    await enteredDefer;
+
+    const bound = await client.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: term.id,
+      handoffId: "h-e2e-unarchive-wake",
+      epoch: 1,
+    });
+    expect(bound.ok).toBe(true);
+
+    await client.archiveAgent(term.id);
+    expect(agentManager.getAgent(term.id)).toBeNull();
+
+    releaseDeferGate();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(receivedPrompts.filter((p) => p.text.includes("DEFER_UNARCHIVE"))).toHaveLength(0);
+    expect(
+      streamSpy.mock.calls.filter(
+        (c) => c[0] === pred.id && JSON.stringify(c[1]).includes("DEFER_UNARCHIVE"),
+      ),
+    ).toHaveLength(1);
+    expect(streamSpy.mock.calls.filter((c) => c[0] === term.id)).toHaveLength(0);
+
+    await client.unarchiveAgent(term.id);
+    await expect
+      .poll(() => receivedPrompts.some((p) => p.text.includes("DEFER_UNARCHIVE")), {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    expect(receivedPrompts.filter((p) => p.text.includes("DEFER_UNARCHIVE"))).toHaveLength(1);
+    expect(
+      streamSpy.mock.calls.filter(
+        (c) => c[0] === pred.id && JSON.stringify(c[1]).includes("DEFER_UNARCHIVE"),
+      ),
+    ).toHaveLength(1);
+    expect(streamSpy.mock.calls.filter((c) => c[0] === term.id)).toHaveLength(1);
+  } finally {
+    releasePredBusy();
+    releaseDeferGate();
+    await client?.close();
+    await daemon?.close();
+  }
+}, 45_000);

@@ -792,6 +792,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const fenceWaiters = new Map<string, Array<() => void>>();
   const pendingSaves = new Map<string, Set<Promise<void>>>();
   const pendingBoundFenceRetries = new Set<string>();
+  const deferredMigrationByTerminal = new Map<string, Set<string>>();
+  const deferredTerminalByPredecessor = new Map<string, string>();
+  const reactivationEpochByTerminal = new Map<string, number>();
   const unclearedIds = new Map<string, Set<string>>();
   const unresolvedTombstonesByRecipient = new Map<string, Set<string>>();
 
@@ -1197,6 +1200,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     clearCap(inbox);
     clearSoftSteerTimer(inbox);
     clearRetryTimer(inbox);
+    clearDeferredTerminalWait(recipientId);
     if (inboxes.get(recipientId) === inbox) inboxes.delete(recipientId);
   }
 
@@ -1619,6 +1623,39 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     }
   }
 
+  function clearDeferredTerminalWait(recipientId: string): void {
+    const previousTerminal = deferredTerminalByPredecessor.get(recipientId);
+    if (!previousTerminal) return;
+    deferredTerminalByPredecessor.delete(recipientId);
+    const waiters = deferredMigrationByTerminal.get(previousTerminal);
+    if (!waiters) return;
+    waiters.delete(recipientId);
+    if (waiters.size === 0) deferredMigrationByTerminal.delete(previousTerminal);
+  }
+
+  function noteDeferredTerminalWait(recipientId: string, terminalId: string): void {
+    if (closed || deferredTerminalByPredecessor.get(recipientId) === terminalId) return;
+    clearDeferredTerminalWait(recipientId);
+    deferredTerminalByPredecessor.set(recipientId, terminalId);
+    const waiters = deferredMigrationByTerminal.get(terminalId) ?? new Set<string>();
+    waiters.add(recipientId);
+    deferredMigrationByTerminal.set(terminalId, waiters);
+  }
+
+  function wakeDeferredMigrationsForTerminal(terminalId: string): void {
+    if (closed) return;
+    const waiters = deferredMigrationByTerminal.get(terminalId);
+    if (!waiters?.size) return;
+    for (const predId of Array.from(waiters)) {
+      clearDeferredTerminalWait(predId);
+      if (!handoffLinks.has(predId)) continue;
+      if ((inboxes.get(predId)?.messages.length ?? 0) === 0) continue;
+      run(predId, async () => {
+        await migrateDeferredBoundInbox(predId);
+      });
+    }
+  }
+
   function scheduleBoundMigrationAfterFence(recipientId: string, terminalId: string): void {
     if (closed || pendingBoundFenceRetries.has(recipientId)) return;
     pendingBoundFenceRetries.add(recipientId);
@@ -1638,11 +1675,28 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       });
   }
 
+  function deferInactiveTerminal(
+    recipientId: string,
+    terminalId: string,
+    attemptIndex: number,
+    epochBefore: number,
+  ): "retry" | "done" {
+    if (
+      attemptIndex < MAX_HANDOFF_HOPS &&
+      (reactivationEpochByTerminal.get(terminalId) ?? 0) !== epochBefore
+    ) {
+      return "retry";
+    }
+    noteDeferredTerminalWait(recipientId, terminalId);
+    return "done";
+  }
+
   async function migrateDeferredBoundInbox(
     recipientId: string,
     ids: readonly string[] = [],
   ): Promise<boolean> {
     for (let attemptIndex = 0; attemptIndex <= MAX_HANDOFF_HOPS; attemptIndex += 1) {
+      clearDeferredTerminalWait(recipientId);
       const route = resolveHandoffChainSync(recipientId);
       const terminalId = route.resolvedAgentId;
       if (terminalId === recipientId) return false;
@@ -1651,6 +1705,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         return true;
       }
       try {
+        const epochBefore = reactivationEpochByTerminal.get(terminalId) ?? 0;
         const active = await isRecipientActiveAndUnfenced(terminalId);
         const latestRoute = resolveHandoffChainSync(recipientId);
         if (latestRoute.resolvedAgentId !== terminalId) continue;
@@ -1658,7 +1713,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           scheduleBoundMigrationAfterFence(recipientId, terminalId);
           return true;
         }
-        if (!active) return true;
+        if (!active) {
+          if (deferInactiveTerminal(recipientId, terminalId, attemptIndex, epochBefore) === "retry")
+            continue;
+          return true;
+        }
         await runTrackedStoreMigration(recipientId, terminalId, {
           skipConflicts: true,
           routeAgentIds: latestRoute.chain.slice(1),
@@ -2983,6 +3042,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   }
 
   const unsubscribe = dependencies.subscribe?.((recipientId) => {
+    reactivationEpochByTerminal.set(
+      recipientId,
+      (reactivationEpochByTerminal.get(recipientId) ?? 0) + 1,
+    );
+    wakeDeferredMigrationsForTerminal(recipientId);
     const inbox = inboxes.get(recipientId);
     if (!inbox || inbox.phase === "held" || inbox.restoring) return;
     if (isProviderFailed(recipientId)) {
@@ -3859,6 +3923,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   return {
     async start({ waitForResume } = {}) {
       unresolvedTombstonesByRecipient.clear();
+      deferredMigrationByTerminal.clear();
+      deferredTerminalByPredecessor.clear();
+      reactivationEpochByTerminal.clear();
       for (const link of await store.listHandoffLinks()) {
         handoffLinks.set(link.predecessorAgentId, link.successorAgentId);
       }
@@ -4393,6 +4460,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     close() {
       if (closing) return closing;
       closed = true;
+      deferredMigrationByTerminal.clear();
+      deferredTerminalByPredecessor.clear();
+      reactivationEpochByTerminal.clear();
       unsubscribe?.();
       unsubscribeStop?.();
       for (const cancel of cancelPendingWaits) cancel();
