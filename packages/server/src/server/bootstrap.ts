@@ -1911,6 +1911,8 @@ async function assemblePaseoDaemon({
   agentManager.setArchivedQueueBoundary({
     pendingIds: (agentId) => wsServer?.agentMessages.pendingMessageIds(agentId) ?? [],
     pendingSources: (agentId) => wsServer?.agentMessages.pendingMessageSources(agentId) ?? [],
+    beginArchiveGuard: (agentId) =>
+      wsServer?.agentMessages.beginArchiveGuard(agentId) ?? (() => {}),
     checkArchiveAllowed: async (agentId) => {
       if (!wsServer) return { allowed: true };
       const guard = await wsServer.agentMessages.getArchiveQueueGuard(agentId);

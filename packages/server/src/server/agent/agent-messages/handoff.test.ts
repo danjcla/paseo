@@ -509,6 +509,7 @@ test("multi-hop bind computes hopCount=2, reconciles deduplicated receipts, skip
   await delivery.start();
 
   // Multi-hop hopCount + deduplicated receipt settlement.
+  const dupDispatchCalls: string[] = [];
   const dupOnC = await delivery.enqueue({
     recipientId: "c",
     messageId: "m-dup",
@@ -522,6 +523,9 @@ test("multi-hop bind computes hopCount=2, reconciles deduplicated receipts, skip
     text: "shared",
     fingerprint: "fp-dup",
     source: peer,
+    onDispatch: (disp) => {
+      dupDispatchCalls.push(disp);
+    },
   });
   const hopOnA = await delivery.enqueue({
     recipientId: "a",
@@ -545,21 +549,25 @@ test("multi-hop bind computes hopCount=2, reconciles deduplicated receipts, skip
   expect(delivery.pendingMessageIds("a")).toEqual([]);
   const cItems = await delivery.list("c");
   expect(cItems.items.map((i) => i.id)).toEqual(["m-dup", "m-hop"]);
+  expect(hopOnA.dispatched).toBeTruthy();
   busy = false;
   await delivery.notifyTurnEnded("c");
   await expect(dupOnC.dispatched).resolves.toBe("turn_started");
   await expect(dupOnA.dispatched).resolves.toBe("turn_started");
+  expect(dupDispatchCalls).toEqual(["turn_started"]);
   await expect(hopOnA.dispatched).resolves.toBe("turn_started");
-  expect(
-    (
-      await delivery.enqueue({
-        recipientId: "a",
-        messageId: "m-hop",
-        text: "two hops",
-        source: peer,
-      })
-    ).hopCount,
-  ).toBe(2);
+  // Check migrated item's own hopCount (not only a fresh enqueue).
+  const dupRetryOnA = await delivery.enqueue({
+    recipientId: "a",
+    messageId: "m-hop",
+    text: "two hops",
+    source: peer,
+  });
+  expect(dupRetryOnA).toMatchObject({
+    resolvedAgentId: "c",
+    forwardedFromAgentId: "a",
+    hopCount: 2,
+  });
 
   // Withdrawn item during redirected async store.enqueue must never appear in c's inbox.
   busy = true;
@@ -580,8 +588,8 @@ test("multi-hop bind computes hopCount=2, reconciles deduplicated receipts, skip
     .poll(async () => (await baseStore.listByRecipient("c")).map((r) => r.id), { timeout: 5_000 })
     .not.toContain("m-withdrawn-redir");
 
-  // sendDirect passes resolved recipientId inside JoinedPrompt.
-  await delivery.sendDirect(
+  // sendDirect passes resolved recipientId inside JoinedPrompt and returns forwarding metadata.
+  const directRes = await delivery.sendDirect(
     {
       recipientId: "a",
       prompt: "direct via handoff",
@@ -593,5 +601,324 @@ test("multi-hop bind computes hopCount=2, reconciles deduplicated receipts, skip
     },
   );
   expect(directRecipients).toEqual(["c"]);
+  expect(directRes).toMatchObject({
+    disposition: "turn_started",
+    resolvedAgentId: "c",
+    forwardedFromAgentId: "a",
+    hopCount: 2,
+  });
+  await delivery.close();
+});
+
+test("start quarantines unsubmitted dispatching fingerprint conflicts without aborting startup and purges tombstones globally before any migration", async () => {
+  const home = await createHome();
+  const db = openDb(home);
+  const store = createSqliteAgentMessageQueueStore(db);
+
+  // Finding 3: a-pred has unsubmitted dispatching row colliding with z-succ's different fingerprint.
+  await store.enqueue({
+    id: "m-fp-clash",
+    recipientId: "a-pred",
+    enqueuedAt: "2027-01-01T00:00:00.000Z",
+    text: "from pred",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-pred",
+  });
+  await store.markDispatching("a-pred", ["m-fp-clash"], "2027-01-01T00:00:01.000Z");
+  await store.enqueue({
+    id: "m-fp-clash",
+    recipientId: "z-succ",
+    enqueuedAt: "2027-01-01T00:00:02.000Z",
+    text: "from succ",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-succ",
+  });
+  await store.bindHandoff({
+    predecessorAgentId: "a-pred",
+    successorAgentId: "z-succ",
+    handoffId: "h-startup-clash",
+    epoch: 1,
+    boundAt: "2027-01-01T00:00:03.000Z",
+  });
+  await store.enqueue({
+    id: "m-other-ok",
+    recipientId: "other-agent",
+    enqueuedAt: "2027-01-01T00:00:04.000Z",
+    text: "must still restore",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+  });
+
+  // Finding 6 (both sort orders): tombstoned row on successor must be purged globally before predecessor migrates.
+  // Order 1: pred ("a2-pred") sorts BEFORE succ ("z2-succ"), equal fingerprints.
+  await store.enqueue({
+    id: "m-global-eq",
+    recipientId: "z2-succ",
+    enqueuedAt: "2027-01-01T00:00:05.000Z",
+    text: "eq succ tombstoned",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-eq",
+  });
+  await store.enqueue({
+    id: "m-global-eq",
+    recipientId: "a2-pred",
+    enqueuedAt: "2027-01-01T00:00:06.000Z",
+    text: "eq pred survives",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-eq",
+  });
+  await store.markDispatching("a2-pred", ["m-global-eq"], "2027-01-01T00:00:07.000Z");
+  await store.bindHandoff({
+    predecessorAgentId: "a2-pred",
+    successorAgentId: "z2-succ",
+    handoffId: "h-global-eq",
+    epoch: 1,
+    boundAt: "2027-01-01T00:00:08.000Z",
+  });
+
+  // Order 2: pred ("z3-pred") sorts AFTER succ ("a3-succ"), unequal fingerprints.
+  await store.enqueue({
+    id: "m-global-neq",
+    recipientId: "a3-succ",
+    enqueuedAt: "2027-01-01T00:00:09.000Z",
+    text: "neq succ tombstoned",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-tomb",
+  });
+  await store.enqueue({
+    id: "m-global-neq",
+    recipientId: "z3-pred",
+    enqueuedAt: "2027-01-01T00:00:10.000Z",
+    text: "neq pred survives",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-live",
+  });
+  await store.markDispatching("z3-pred", ["m-global-neq"], "2027-01-01T00:00:11.000Z");
+  await store.bindHandoff({
+    predecessorAgentId: "z3-pred",
+    successorAgentId: "a3-succ",
+    handoffId: "h-global-neq",
+    epoch: 1,
+    boundAt: "2027-01-01T00:00:12.000Z",
+  });
+
+  const errors: Array<{ recipientId: string; messageIds: readonly string[]; message: string }> = [];
+  const delivered: Array<{ recipientId: string; ids: readonly string[]; text: string }> = [];
+  const delivery = createAgentMessageDelivery({
+    store,
+    paseoHome: home,
+    isRunning: () => false,
+    recipientStatus: async (agentId) => {
+      if (agentId === "z2-succ") {
+        return { status: "active", clearedMessageIds: ["m-global-eq"] };
+      }
+      if (agentId === "a3-succ") {
+        return { status: "active", clearedMessageIds: ["m-global-neq"] };
+      }
+      return { status: "active" };
+    },
+    readDeliveryEvidence: async () => ({ matches: [], lastPrompt: null }),
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      delivered.push({
+        recipientId: req.recipientId,
+        ids: req.messageIds,
+        text: typeof req.prompt === "string" ? req.prompt : JSON.stringify(req.prompt),
+      });
+      return "turn_started";
+    },
+    onError: (err, ctx) => {
+      errors.push({
+        recipientId: ctx.recipientId,
+        messageIds: ctx.messageIds,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
+  await delivery.start();
+  await expect
+    .poll(
+      () =>
+        delivered.some((d) => d.recipientId === "other-agent" && d.ids.includes("m-other-ok")) &&
+        delivered.some((d) => d.recipientId === "z2-succ" && d.ids.includes("m-global-eq")) &&
+        delivered.some((d) => d.recipientId === "a3-succ" && d.ids.includes("m-global-neq")),
+      { timeout: 5_000 },
+    )
+    .toBe(true);
+
+  expect(
+    errors.some(
+      (e) =>
+        e.recipientId === "a-pred" &&
+        e.messageIds.includes("m-fp-clash") &&
+        e.message.includes("handoff_migration_fingerprint_conflict"),
+    ),
+  ).toBe(true);
+  // Both conflicting durable rows remain preserved.
+  expect((await store.listByRecipient("a-pred")).map((r) => r.id)).toEqual(["m-fp-clash"]);
+  expect(
+    delivered.find((d) => d.recipientId === "z2-succ" && d.ids.includes("m-global-eq"))?.text,
+  ).toContain("eq pred survives");
+  expect(
+    delivered.find((d) => d.recipientId === "a3-succ" && d.ids.includes("m-global-neq"))?.text,
+  ).toContain("neq pred survives");
+  await delivery.close();
+});
+
+test("withdrawn redirected duplicate never deletes the successor's independently owned row and direct handoff race returns updated route", async () => {
+  const home = await createHome();
+  const db = openDb(home);
+  const baseStore = createSqliteAgentMessageQueueStore(db);
+  let releaseEnqueue!: () => void;
+  const enqueueGate = new Promise<void>((r) => {
+    releaseEnqueue = r;
+  });
+  let notifyIntercepted!: () => void;
+  const intercepted = new Promise<void>((r) => {
+    notifyIntercepted = r;
+  });
+  const wrappedStore: AgentMessageQueueStore = {
+    ...baseStore,
+    async enqueue(input) {
+      if (input.recipientId === "dup-pred" && input.id === "m-owned-by-succ") {
+        notifyIntercepted();
+        await enqueueGate;
+        await baseStore.bindHandoff({
+          predecessorAgentId: "dup-pred",
+          successorAgentId: "dup-succ",
+          handoffId: "h-dup-withdraw",
+          epoch: 1,
+          boundAt: "2027-01-01T00:00:00.000Z",
+        });
+      }
+      return baseStore.enqueue(input);
+    },
+  };
+
+  let busy = true;
+  const delivered: Array<{ recipientId: string; ids: readonly string[] }> = [];
+  const delivery = createAgentMessageDelivery({
+    store: wrappedStore,
+    paseoHome: home,
+    isRunning: () => busy,
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      delivered.push({ recipientId: req.recipientId, ids: req.messageIds });
+      return "turn_started";
+    },
+    onError: () => undefined,
+  });
+  await delivery.start();
+
+  // Finding 5: dup-succ independently owns m-owned-by-succ.
+  const ownerReceipt = await delivery.enqueue({
+    recipientId: "dup-succ",
+    messageId: "m-owned-by-succ",
+    text: "owned",
+    fingerprint: "fp-owned",
+    source: peer,
+  });
+  const racingWithdraw = delivery.enqueue({
+    recipientId: "dup-pred",
+    messageId: "m-owned-by-succ",
+    text: "owned",
+    fingerprint: "fp-owned",
+    source: peer,
+  });
+  await intercepted;
+  await delivery.clearRecipient("dup-pred", "archived");
+  releaseEnqueue();
+  await racingWithdraw.catch(() => undefined);
+
+  // Successor's durable row MUST survive and dispatch normally.
+  expect((await baseStore.listByRecipient("dup-succ")).map((r) => r.id)).toContain(
+    "m-owned-by-succ",
+  );
+  busy = false;
+  await delivery.notifyTurnEnded("dup-succ");
+  await expect(ownerReceipt.dispatched).resolves.toBe("turn_started");
+  expect(
+    delivered.some((d) => d.recipientId === "dup-succ" && d.ids.includes("m-owned-by-succ")),
+  ).toBe(true);
+
+  // Finding 7: sendDirect hopping again while waiting in lane returns authoritative recipient + hopCount.
+  let releaseLane!: () => void;
+  const laneGate = new Promise<void>((r) => {
+    releaseLane = r;
+  });
+  const firstDirect = delivery.sendDirect(
+    { recipientId: "hop-1", prompt: "hold lane" },
+    async () => {
+      await laneGate;
+      return { disposition: "turn_started", started: Promise.resolve() };
+    },
+  );
+  const secondRecipients: string[] = [];
+  const secondDirect = delivery.sendDirect(
+    { recipientId: "hop-1", prompt: "must follow hop-2" },
+    async (joined) => {
+      secondRecipients.push(joined.recipientId);
+      return { disposition: "turn_started", started: Promise.resolve() };
+    },
+  );
+  await delivery.bindHandoff({
+    predecessorAgentId: "hop-1",
+    successorAgentId: "hop-2",
+    handoffId: "h-lane-race",
+    epoch: 1,
+  });
+  releaseLane();
+  await firstDirect;
+  const res = await secondDirect;
+  expect(secondRecipients).toEqual(["hop-2"]);
+  expect(res).toMatchObject({
+    disposition: "turn_started",
+    resolvedAgentId: "hop-2",
+    forwardedFromAgentId: "hop-1",
+    hopCount: 1,
+  });
   await delivery.close();
 });

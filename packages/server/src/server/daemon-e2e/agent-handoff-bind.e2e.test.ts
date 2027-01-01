@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { DaemonRpcError } from "@getpaseo/client";
 import { createTempDir } from "../../test-utils/temp-dir.js";
 import { resolveDaemonVersion } from "../daemon-version.js";
@@ -350,6 +350,239 @@ test("scoped session is denied out-of-scope handoff binds and redirected sends",
     await scoped?.close();
     await admin?.close();
     await owner?.close();
+    await daemon?.close();
+  }
+}, 45_000);
+
+test("scoped session is denied legacy provider switches and schedules redirected out of scope", async () => {
+  const cwd = await createTempDir("agent-handoff-switch-schedule-");
+  const allowedDir = path.join(cwd, "allowed");
+  const outsideDir = path.join(cwd, "outside");
+  await Promise.all([mkdir(allowedDir), mkdir(outsideDir)]);
+
+  const receivedPrompts: Array<{ text: string; sessionId: string }> = [];
+  let releaseSuccBusyTurn!: () => void;
+  const succBusyTurnGate = new Promise<void>((resolve) => {
+    releaseSuccBusyTurn = resolve;
+  });
+
+  let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+  let admin: DaemonClient | undefined;
+  let scoped: DaemonClient | undefined;
+  let owner: ReturnType<typeof makeOwnerIpcClient> | undefined;
+  try {
+    daemon = await createTestPaseoDaemon({
+      paseoHomeRoot: path.join(cwd, "home"),
+      workDir: path.join(cwd, "static"),
+      cleanup: false,
+      pluginsEnabled: false,
+      agentClients: {
+        codex: createTestAgentClient("codex", {
+          onStartTurn(prompt, ctx) {
+            const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+            receivedPrompts.push({ text, sessionId: ctx.sessionId });
+          },
+          async beforeTurnComplete(prompt) {
+            const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+            if (text.includes("HOLD_OUTSIDE_BUSY")) {
+              await succBusyTurnGate;
+            }
+          },
+        }),
+      },
+    });
+    owner = makeOwnerIpcClient(
+      daemon.ownerEndpoint!,
+      resolveDaemonVersion(import.meta.url),
+      "owner-handoff-switch-schedule",
+    );
+    await owner.connect();
+    admin = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      clientId: "cid_handoff_sched_admin",
+    });
+    await admin.connect();
+    const beforeIds = new Set(
+      (await owner.listConnectedClients({ includeInternal: true })).sessions.map(
+        (s) => s.sessionId,
+      ),
+    );
+    scoped = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      clientId: "cid_handoff_sched_scoped",
+    });
+    await scoped.connect();
+
+    const pred = await admin.createAgent({ config: { provider: "codex", cwd: allowedDir } });
+    const succ = await admin.createAgent({ config: { provider: "codex", cwd: outsideDir } });
+
+    const { sessions } = await owner.listConnectedClients({ includeInternal: true });
+    const scopedSession = sessions.find((s) => !beforeIds.has(s.sessionId));
+    expect(scopedSession).toBeTruthy();
+    await owner.setAccessSessionScope(scopedSession!.sessionId, { pathPrefixes: [allowedDir] });
+
+    // Create a schedule targeting pred while it is unbound and visible to the scoped session.
+    const createdSchedule = await admin.scheduleCreate({
+      prompt: "SCHED_HANDOFF_TEST",
+      cadence: { type: "every", everyMs: 3_600_000 },
+      target: { type: "agent", agentId: pred.id },
+      runOnCreate: false,
+    });
+    const scheduleId = createdSchedule.schedule!.id;
+    expect((await scoped.scheduleList()).schedules.map((s) => s.id)).toContain(scheduleId);
+
+    // Put a queued item on succ so pending-queue fallback exists on the effective target too.
+    await admin.sendMessage(succ.id, "HOLD_OUTSIDE_BUSY");
+    await expect
+      .poll(() => receivedPrompts.some((p) => p.text.includes("HOLD_OUTSIDE_BUSY")), {
+        timeout: 5_000,
+      })
+      .toBe(true);
+    await admin.sendMessage(succ.id, "OUTSIDE_QUEUED", {
+      activeTurnBehavior: "queue",
+      messageId: "mid-outside-queued",
+    });
+
+    // Bind pred -> succ (outside allowedDir).
+    expect(
+      (
+        await admin.bindAgentHandoff({
+          predecessorAgentId: pred.id,
+          successorAgentId: succ.id,
+          handoffId: "hoff-sched-switch-out",
+          epoch: 1,
+        })
+      ).ok,
+    ).toBe(true);
+
+    const expectDeniedWithoutTargetLeak = async (promise: Promise<unknown>): Promise<void> => {
+      let err: unknown;
+      try {
+        await promise;
+      } catch (caught) {
+        err = caught;
+      }
+      expect(err).toBeInstanceOf(DaemonRpcError);
+      expect(err).toMatchObject({ code: "access_denied" });
+      expect((err as Error).message).not.toContain(succ.id);
+    };
+
+    // Finding 1: legacy provider switch (queued and direct/fallback) denies without leaking succ.id.
+    await expectDeniedWithoutTargetLeak(
+      scoped.switchAgentProviderAndSendLegacy(pred.id, {
+        provider: "codex",
+        text: "SWITCH_QUEUE_FORBIDDEN",
+        activeTurnBehavior: "queue",
+      }),
+    );
+    await expectDeniedWithoutTargetLeak(
+      scoped.switchAgentProviderAndSendLegacy(pred.id, {
+        provider: "codex",
+        text: "SWITCH_DIRECT_FORBIDDEN",
+      }),
+    );
+
+    // Finding 2: schedule list omits redirected schedule and inspect/logs/run-once deny without leaking succ.id.
+    expect((await scoped.scheduleList()).schedules.map((s) => s.id)).not.toContain(scheduleId);
+    await expectDeniedWithoutTargetLeak(scoped.scheduleInspect({ id: scheduleId }));
+    await expectDeniedWithoutTargetLeak(scoped.scheduleLogs({ id: scheduleId }));
+    await expectDeniedWithoutTargetLeak(scoped.scheduleRunOnce({ id: scheduleId }));
+
+    releaseSuccBusyTurn();
+    await expect
+      .poll(() => receivedPrompts.some((p) => p.text.includes("OUTSIDE_QUEUED")), {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    await expectDeniedWithoutTargetLeak(
+      scoped.switchAgentProviderAndSendLegacy(pred.id, {
+        provider: "codex",
+        text: "SWITCH_IDLE_DIRECT_FORBIDDEN",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 150));
+    expect(receivedPrompts.some((p) => p.text.includes("SWITCH_QUEUE_FORBIDDEN"))).toBe(false);
+    expect(receivedPrompts.some((p) => p.text.includes("SWITCH_DIRECT_FORBIDDEN"))).toBe(false);
+    expect(receivedPrompts.some((p) => p.text.includes("SWITCH_IDLE_DIRECT_FORBIDDEN"))).toBe(
+      false,
+    );
+    expect(receivedPrompts.some((p) => p.text.includes("SCHED_HANDOFF_TEST"))).toBe(false);
+
+    // Admin can still run the bound schedule once and it delivers to succ.
+    await admin.scheduleRunOnce({ id: scheduleId });
+    await expect
+      .poll(() => receivedPrompts.some((p) => p.text.includes("SCHED_HANDOFF_TEST")), {
+        timeout: 10_000,
+      })
+      .toBe(true);
+  } finally {
+    releaseSuccBusyTurn();
+    await scoped?.close();
+    await admin?.close();
+    await owner?.close();
+    await daemon?.close();
+  }
+}, 45_000);
+
+test("WS direct send propagates forwarding metadata when handoff binds after ingress resolution", async () => {
+  const cwd = await createTempDir("agent-handoff-ws-direct-race-");
+  const receivedPrompts: string[] = [];
+  const base = createTestAgentClient("codex", {
+    onStartTurn(prompt) {
+      receivedPrompts.push(typeof prompt === "string" ? prompt : JSON.stringify(prompt));
+    },
+  });
+
+  let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+  let client: DaemonClient | undefined;
+  try {
+    daemon = await createTestPaseoDaemon({
+      paseoHomeRoot: path.join(cwd, "home"),
+      workDir: path.join(cwd, "static"),
+      cleanup: false,
+      pluginsEnabled: false,
+      agentClients: { codex: base },
+    });
+    client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    await client.connect();
+
+    const predDirect = await client.createAgent({ config: { provider: "codex", cwd } });
+    const succDirect = await client.createAgent({ config: { provider: "codex", cwd } });
+
+    const agentManager = daemon.daemon.agentManager;
+    const streamSpy = vi.spyOn(agentManager, "streamAgent");
+    const origSetTitle = agentManager.setTitle.bind(agentManager);
+    let raceTriggered = false;
+    agentManager.setTitle = async (id, title, options) => {
+      if (!raceTriggered && id === predDirect.id) {
+        raceTriggered = true;
+        const bound = await client!.bindAgentHandoff({
+          predecessorAgentId: predDirect.id,
+          successorAgentId: succDirect.id,
+          handoffId: "hoff-ws-direct-race",
+          epoch: 1,
+        });
+        expect(bound.ok).toBe(true);
+      }
+      return origSetTitle(id, title, options);
+    };
+
+    const directRes = await client.sendMessage(predDirect.id, "WS_DIRECT_RACE");
+    expect(raceTriggered).toBe(true);
+    expect(directRes).toMatchObject({
+      resolvedAgentId: succDirect.id,
+      forwardedFromAgentId: predDirect.id,
+      hopCount: 1,
+    });
+    await expect
+      .poll(() => receivedPrompts.some((text) => text.includes("WS_DIRECT_RACE")), {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    expect(receivedPrompts.filter((text) => text.includes("WS_DIRECT_RACE"))).toHaveLength(1);
+    expect(streamSpy.mock.calls.map((call) => call[0])).toEqual([succDirect.id]);
+  } finally {
+    await client?.close();
     await daemon?.close();
   }
 }, 45_000);

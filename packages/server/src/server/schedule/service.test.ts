@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { deriveAgentStateBucket } from "@getpaseo/protocol/agent-state-bucket";
+import { AgentHandoffScopeError } from "../agent/agent-messages/index.js";
 import { AgentManager } from "../agent/agent-manager.js";
 import {
   TestAgentStorage as AgentStorage,
@@ -4247,5 +4248,89 @@ describe("ScheduleService", () => {
     expect((await service.inspect(created.id)).status).toBe("completed");
     bound = false;
     await service.stop();
+  });
+
+  test("pinned manual runOnce rejects handoff drift without leaking target while periodic tick follows handoff", async () => {
+    const predId = "66666666-6666-4666-8666-666666666666";
+    const succId = "77777777-7777-4777-8777-777777777777";
+    const manager = new AgentManager({
+      logger: createTestLogger(),
+      clients: createTestAgentClients(),
+      registry: agentStorage,
+    });
+    await manager.createAgent({ provider: "codex", cwd: tempDir }, predId, {
+      workspaceId: "wks_sched_drift",
+    });
+    await manager.createAgent({ provider: "codex", cwd: tempDir }, succId, {
+      workspaceId: "wks_sched_drift",
+    });
+    const steerSpy = vi.spyOn(manager, "steerOrReplaceActiveTurn");
+
+    let resolveCount = 0;
+    let mode: "before_run" | "mid_run" | "follow" = "before_run";
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: manager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      resolveHandoffTarget: async (id) => {
+        resolveCount += 1;
+        const shouldRedirect =
+          id === predId && (mode === "before_run" || mode === "follow" || resolveCount >= 2);
+        return shouldRedirect
+          ? {
+              requestedAgentId: predId,
+              resolvedAgentId: succId,
+              forwardedFromAgentId: predId,
+              hopCount: 1,
+              chain: [predId, succId],
+            }
+          : { requestedAgentId: id, resolvedAgentId: id, hopCount: 0, chain: [id] };
+      },
+    });
+    await service.recover();
+    await service.start();
+    try {
+      const created = await service.create({
+        prompt: "check handoff drift",
+        cadence: { type: "every", everyMs: 60_000 },
+        target: { type: "agent", agentId: predId },
+        runOnCreate: false,
+      });
+
+      // Drift before runSchedule records a run: throws before creating any run entry.
+      await expect(service.runOnce(created.id, { pinnedAgentId: predId })).rejects.toThrow(
+        AgentHandoffScopeError,
+      );
+      expect((await service.inspect(created.id)).runs).toEqual([]);
+      expect(steerSpy).not.toHaveBeenCalled();
+
+      // Drift between runSchedule pre-check and executeAgentSchedule pre-dispatch: records sanitized failure.
+      mode = "mid_run";
+      resolveCount = 0;
+      await expect(service.runOnce(created.id, { pinnedAgentId: predId })).rejects.toThrow(
+        AgentHandoffScopeError,
+      );
+      const afterMidDrift = await service.inspect(created.id);
+      expect(afterMidDrift.runs).toHaveLength(1);
+      expect(afterMidDrift.runs[0]).toMatchObject({
+        status: "failed",
+        error: "Schedule target changed outside caller scope",
+      });
+      expect(afterMidDrift.runs[0]?.error).not.toContain(succId);
+      expect(steerSpy).not.toHaveBeenCalled();
+
+      // Periodic tick (unpinned) continues following the handoff to succ.
+      mode = "follow";
+      now = new Date(now.getTime() + 60_000);
+      await service.tick();
+      expect(steerSpy.mock.calls.map((call) => call[0])).toEqual([succId]);
+      const afterTick = await service.inspect(created.id);
+      expect(afterTick.runs.at(-1)).toMatchObject({ status: "succeeded", agentId: succId });
+    } finally {
+      await service.stop();
+    }
   });
 });

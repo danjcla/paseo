@@ -13976,6 +13976,10 @@ test("failed migrateBoundPending never clears predecessor queue and non-forced a
   let guardChecks = 0;
   let failMigration = true;
   let blockSecondCheck = false;
+  let archivedCallbackCalls = 0;
+  manager.setAgentArchivedCallback(() => {
+    archivedCallbackCalls += 1;
+  });
   manager.setArchivedQueueBoundary({
     pendingIds: () => ["m-bound"],
     checkArchiveAllowed: async () => {
@@ -14005,12 +14009,14 @@ test("failed migrateBoundPending never clears predecessor queue and non-forced a
   expect((await storage.get(agent.id))?.archivedAt).toBeUndefined();
   expect((await storage.get(agent.id))?.archivedQueueIds).toBeUndefined();
   expect(clearCalls).toBe(0);
+  expect(archivedCallbackCalls).toBe(0);
 
-  // Forced archive preserves durable rows and avoids stamping new archivedQueueIds when migration fails.
+  // Forced archive preserves durable rows, avoids stamping new archivedQueueIds, and still fires onAgentArchived.
   await manager.archiveAgentForClient(agent.id, { force: true });
   expect((await storage.get(agent.id))?.archivedAt).toBeTruthy();
   expect((await storage.get(agent.id))?.archivedQueueIds).toBeUndefined();
   expect(clearCalls).toBe(0);
+  expect(archivedCallbackCalls).toBe(1);
 
   // Non-forced archive re-checks the queue guard right before persisting archivedAt.
   await manager.unarchiveSnapshot(agent.id);
@@ -14023,6 +14029,142 @@ test("failed migrateBoundPending never clears predecessor queue and non-forced a
   });
   expect((await storage.get(agent.id))?.archivedAt).toBeNull();
   expect(clearCalls).toBe(0);
+});
+
+test("archive admission fence blocks sends during migration/commit on live and unloaded agents and refuses archiving when bound terminal is fenced", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-archive-fence-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const store = createMemoryAgentMessageQueueStore();
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient() },
+    registry: storage,
+    logger,
+  });
+  const delivery = createAgentMessageDelivery({
+    store,
+    paseoHome: workdir,
+    recipientStatus: async (id) => {
+      const rec = await storage.get(id);
+      if (!rec) return { status: "deleted" };
+      return rec.archivedAt ? { status: "archived" } : { status: "active" };
+    },
+    dispatch: async () => "turn_started",
+    onError: () => undefined,
+  });
+
+  let releaseMigration!: () => void;
+  let migrationEntered!: () => void;
+  let gateMigration = false;
+  let migrationGate = new Promise<void>((r) => {
+    releaseMigration = r;
+  });
+  let migrationStarted = new Promise<void>((r) => {
+    migrationEntered = r;
+  });
+  manager.setArchivedQueueBoundary({
+    pendingIds: (id) => delivery.pendingMessageIds(id),
+    pendingSources: (id) => delivery.pendingMessageSources(id),
+    beginArchiveGuard: (id) => delivery.beginArchiveGuard(id),
+    checkArchiveAllowed: async (id) => {
+      const guard = await delivery.getArchiveQueueGuard(id);
+      if (!guard.boundSuccessorId && guard.undeliveredCount > 0) {
+        return { allowed: false, undeliveredCount: guard.undeliveredCount };
+      }
+      return { allowed: true };
+    },
+    migrateBoundPending: async (id) => {
+      if (gateMigration) {
+        migrationEntered();
+        await migrationGate;
+      }
+      await delivery.migrateQueuedForBoundPredecessor(id);
+    },
+    clearArchived: async (id) => {
+      await delivery.clearRecipient(id, "archived");
+      return { cleared: true };
+    },
+  });
+
+  try {
+    for (const mode of ["live", "unloaded"] as const) {
+      const agent = await manager.createAgent(
+        { provider: "codex", cwd: workdir, title: `Fence-${mode}` },
+        undefined,
+        { workspaceId: undefined },
+      );
+      if (mode === "unloaded") {
+        await manager.closeAgent(agent.id);
+      }
+      gateMigration = true;
+      migrationGate = new Promise<void>((r) => {
+        releaseMigration = r;
+      });
+      migrationStarted = new Promise<void>((r) => {
+        migrationEntered = r;
+      });
+      const archivePromise = manager.archiveAgentForClient(agent.id);
+      await migrationStarted;
+      const sendPromise = delivery.enqueue({
+        recipientId: agent.id,
+        messageId: `mid-fence-${mode}`,
+        text: "late send during archive",
+        unarchive: false,
+      });
+      releaseMigration();
+      await archivePromise;
+      await expect(sendPromise).rejects.toThrow();
+      expect((await store.listByRecipient(agent.id)).map((r) => r.id)).toEqual([]);
+      gateMigration = false;
+    }
+
+    // Archiving a bound predecessor with queued rows must refuse while terminal successor is fenced mid-archive.
+    const pred = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Pred-Bound-Fenced" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    const succ = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Succ-Fenced" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    // Put a dispatching row on pred before binding so migration leaves it on pred while succ is fenced.
+    await store.enqueue({
+      id: "mid-pred-disp",
+      recipientId: pred.id,
+      enqueuedAt: "2027-01-01T00:00:00.000Z",
+      text: "in flight",
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+    });
+    await store.markDispatching(pred.id, ["mid-pred-disp"], "2027-01-01T00:00:01.000Z");
+    await delivery.bindHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: succ.id,
+      handoffId: "h-term-fenced",
+      epoch: 1,
+    });
+    const releaseSuccFence = delivery.beginArchiveGuard(succ.id);
+    try {
+      expect(await delivery.getArchiveQueueGuard(pred.id)).toEqual({
+        boundSuccessorId: null,
+        undeliveredCount: 1,
+      });
+      await expect(delivery.migrateQueuedForBoundPredecessor(pred.id)).rejects.toMatchObject({
+        code: "AGENT_QUEUE_NONEMPTY",
+        undeliveredCount: 1,
+      });
+    } finally {
+      releaseSuccFence();
+    }
+  } finally {
+    await delivery.close().catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
 });
 
 test("native archive and restore release the loaded session writer", async () => {

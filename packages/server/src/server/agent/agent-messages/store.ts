@@ -43,7 +43,7 @@ export class AgentHandoffScopeError extends Error {
   readonly resolvedAgentId: string;
 
   constructor(resolvedAgentId: string, message?: string) {
-    super(message ?? `Agent ${resolvedAgentId} is outside this session's scope`);
+    super(message ?? "Redirected handoff target is outside this session's scope");
     this.name = "AgentHandoffScopeError";
     this.resolvedAgentId = resolvedAgentId;
   }
@@ -284,9 +284,13 @@ export interface AgentMessageQueueStore {
   listHandoffLinks(): Promise<HandoffLinkRecord[]>;
   resolveHandoffTarget(agentId: string): Promise<HandoffTargetResolution>;
   listPredecessorAgentIds(agentId: string): Promise<string[]>;
-  migrateQueuedForBoundPredecessor(predecessorAgentId: string): Promise<{
+  migrateQueuedForBoundPredecessor(
+    predecessorAgentId: string,
+    options?: { skipConflicts?: boolean },
+  ): Promise<{
     targetAgentId: string;
     migratedRecords: PersistedQueuedMessage[];
     deduplicatedIds: string[];
+    conflictedIds: string[];
   } | null>;
 }

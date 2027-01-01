@@ -739,6 +739,7 @@ export interface AgentArchivedContext {
   wasActive: boolean;
   hasQueuedMessageFrom?: (subscriberAgentId: string) => boolean;
   skipClear?: boolean;
+  onBoundaryCleared?: () => void;
 }
 
 export type AgentArchivedCallback = (
@@ -785,6 +786,8 @@ export interface ArchivedQueueBoundary {
   pendingIds(agentId: string): readonly string[];
   /** Sources of messages currently queued in memory for `agentId`, captured before clearing. */
   pendingSources?(agentId: string): ReadonlyArray<AgentPromptSource | null>;
+  /** Blocks new message admissions for `agentId` while archive guard, migration, and clear run. */
+  beginArchiveGuard?(agentId: string): () => void;
   /** Refuses archiving when undelivered queue items remain without a bound successor. */
   checkArchiveAllowed?(
     agentId: string,
@@ -5110,36 +5113,42 @@ export class AgentManager {
       enforceQueueGuard?: boolean;
     },
   ): Promise<ArchivedStoredAgentRecord> {
-    const { migrationFailed } = await this.prepareArchiveQueueBoundary(
-      record.id,
-      Boolean(options?.enforceQueueGuard),
-    );
-    const preservedArchivedAt = this.hasPendingSendRestore(record.id)
-      ? undefined
-      : record.archivedAt;
-    const preClosure = options?.preClosure ?? this.capturePreClosureActiveState(record.id);
-    const archivedRecord = await this.persistArchivedRecord(record, {
-      archivedAt: preservedArchivedAt ?? archivedAt,
-      updatedAt: archivedAt,
-      caller: options?.caller,
-      skipPendingQueueIds: migrationFailed,
-    });
+    const releaseArchiveFence = this.archivedQueueBoundary?.beginArchiveGuard?.(record.id);
+    try {
+      const { migrationFailed } = await this.prepareArchiveQueueBoundary(
+        record.id,
+        Boolean(options?.enforceQueueGuard),
+      );
+      const preservedArchivedAt = this.hasPendingSendRestore(record.id)
+        ? undefined
+        : record.archivedAt;
+      const preClosure = options?.preClosure ?? this.capturePreClosureActiveState(record.id);
+      const archivedRecord = await this.persistArchivedRecord(record, {
+        archivedAt: preservedArchivedAt ?? archivedAt,
+        updatedAt: archivedAt,
+        caller: options?.caller,
+        skipPendingQueueIds: migrationFailed,
+      });
 
-    if (this.agents.has(record.id)) {
-      this.notifyAgentState(record.id);
-    } else if (!archivedRecord.internal) {
-      this.dispatchStoredAgentUpdated(archivedRecord);
+      if (this.agents.has(record.id)) {
+        this.notifyAgentState(record.id);
+      } else if (!archivedRecord.internal) {
+        this.dispatchStoredAgentUpdated(archivedRecord);
+      }
+
+      await this.fireAgentArchived(record.id, {
+        actorAgentId: options?.actorAgentId,
+        title: archivedRecord.title,
+        wasActive: preClosure.wasActive,
+        hasQueuedMessageFrom: preClosure.hasQueuedMessageFrom,
+        skipClear: migrationFailed,
+        onBoundaryCleared: releaseArchiveFence,
+      });
+
+      return archivedRecord;
+    } finally {
+      releaseArchiveFence?.();
     }
-
-    await this.fireAgentArchived(record.id, {
-      actorAgentId: options?.actorAgentId,
-      title: archivedRecord.title,
-      wasActive: preClosure.wasActive,
-      hasQueuedMessageFrom: preClosure.hasQueuedMessageFrom,
-      skipClear: migrationFailed,
-    });
-
-    return archivedRecord;
   }
 
   private async persistArchivedRecord(
@@ -5234,7 +5243,11 @@ export class AgentManager {
   }
 
   private async fireAgentArchived(agentId: string, context?: AgentArchivedContext): Promise<void> {
-    await this.clearArchivedQueueBoundary(agentId, context);
+    try {
+      await this.clearArchivedQueueBoundary(agentId, context);
+    } finally {
+      context?.onBoundaryCleared?.();
+    }
     const callback = this.onAgentArchived;
     if (!callback) {
       return;
@@ -6054,34 +6067,40 @@ export class AgentManager {
       throw new Error(`Agent not found: ${agentId}`);
     }
 
-    const { migrationFailed } = await this.prepareArchiveQueueBoundary(
-      agentId,
-      Boolean(options?.enforceQueueGuard),
-    );
-    // Archiving is the agent's latest change, as markRecordArchived records it for a loaded agent.
-    const archivedRecord = await this.persistArchivedRecord(record, {
-      archivedAt,
-      updatedAt: archivedAt,
-      caller: options?.caller,
-      skipPendingQueueIds: migrationFailed,
-    });
-    const nextRecord = await this.reconcilePendingNativeRestoreUnlocked(archivedRecord);
+    const releaseArchiveFence = this.archivedQueueBoundary?.beginArchiveGuard?.(agentId);
+    try {
+      const { migrationFailed } = await this.prepareArchiveQueueBoundary(
+        agentId,
+        Boolean(options?.enforceQueueGuard),
+      );
+      // Archiving is the agent's latest change, as markRecordArchived records it for a loaded agent.
+      const archivedRecord = await this.persistArchivedRecord(record, {
+        archivedAt,
+        updatedAt: archivedAt,
+        caller: options?.caller,
+        skipPendingQueueIds: migrationFailed,
+      });
+      const nextRecord = await this.reconcilePendingNativeRestoreUnlocked(archivedRecord);
 
-    this.paseoToolPolicies.delete(agentId);
-    this.detachPluginTools(agentId);
-    this.mcpTokenRegistry.revoke(agentId);
-    if (!nextRecord.internal) this.dispatchStoredAgentUpdated(nextRecord);
+      this.paseoToolPolicies.delete(agentId);
+      this.detachPluginTools(agentId);
+      this.mcpTokenRegistry.revoke(agentId);
+      if (!nextRecord.internal) this.dispatchStoredAgentUpdated(nextRecord);
 
-    await this.fireAgentArchived(agentId, {
-      actorAgentId: options?.actorAgentId,
-      title: nextRecord.title,
-      wasActive: preClosure.wasActive,
-      hasQueuedMessageFrom: preClosure.hasQueuedMessageFrom,
-      skipClear: migrationFailed,
-    });
-    await this.cascadeArchiveChildren(archivedRecord, options?.caller);
+      await this.fireAgentArchived(agentId, {
+        actorAgentId: options?.actorAgentId,
+        title: nextRecord.title,
+        wasActive: preClosure.wasActive,
+        hasQueuedMessageFrom: preClosure.hasQueuedMessageFrom,
+        skipClear: migrationFailed,
+        onBoundaryCleared: releaseArchiveFence,
+      });
+      await this.cascadeArchiveChildren(archivedRecord, options?.caller);
 
-    return nextRecord;
+      return nextRecord;
+    } finally {
+      releaseArchiveFence?.();
+    }
   }
 
   async unarchiveSnapshot(

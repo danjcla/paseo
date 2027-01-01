@@ -1547,7 +1547,42 @@ export class Session {
     });
     this.scheduleService = scheduleService;
     this.scheduleSession = new ScheduleSession({
-      host: { emit: (msg) => this.emit(msg) },
+      host: {
+        emit: (msg) => this.emit(msg),
+        authorizeManualRunTarget: async (scheduleId) => {
+          if (!this.authorization.hasScope()) return { ok: true };
+          const target = await this.scheduleSession.inspectScheduleTarget(scheduleId);
+          if (!target) {
+            return { ok: false, reason: `Schedule ${scheduleId} is outside session scope` };
+          }
+          if (target.type !== "agent") return { ok: true };
+          const handoff = await this.agentMessages.resolveHandoffTarget(target.agentId);
+          await this.scopeResolver.refresh();
+          if (!(await this.scopeResolver.allowsAgentId(handoff.resolvedAgentId))) {
+            return {
+              ok: false,
+              reason: "Redirected schedule target is outside this session's scope",
+            };
+          }
+          return { ok: true, pinnedAgentId: handoff.resolvedAgentId };
+        },
+        emitAccessDenied: (request, reason) => {
+          this.emitAccessDenied({
+            operation: request.requestType,
+            requirement: SCOPE_DENIAL_REQUIREMENT,
+            reason,
+          });
+          this.emit({
+            type: "rpc_error",
+            payload: {
+              requestId: request.requestId,
+              requestType: request.requestType,
+              error: reason,
+              code: "access_denied",
+            },
+          });
+        },
+      },
       scheduleService,
       logger: this.sessionLogger,
       flushLiveHeartbeats: () => this.liveHeartbeats.flush({}),
@@ -3338,6 +3373,8 @@ export class Session {
         return terminal ? { workspaceId: terminal.workspaceId, cwd: terminal.cwd } : undefined;
       },
       getScheduleTarget: (scheduleId) => this.scheduleSession.inspectScheduleTarget(scheduleId),
+      resolveHandoffAgentId: (agentId) =>
+        this.agentMessages.resolveHandoffTargetSync(agentId).resolvedAgentId,
     });
   }
 
@@ -11562,6 +11599,27 @@ export class Session {
       });
     } catch (error) {
       if (this.delivery.requestSignal.aborted) return;
+      if (error instanceof AgentHandoffScopeError) {
+        const reason = "Redirected handoff target is outside this session's scope";
+        this.emitAccessDenied({
+          operation: "agent.provider.switch.request",
+          requirement: SCOPE_DENIAL_REQUIREMENT,
+          reason,
+        });
+        this.emitForSource(
+          {
+            type: "rpc_error",
+            payload: {
+              requestId: msg.requestId,
+              requestType: "agent.provider.switch.request",
+              error: reason,
+              code: "access_denied",
+            },
+          },
+          source,
+        );
+        return;
+      }
       const agent = await this.getAgentPayloadById(agentId);
       const moved = agent?.provider === msg.provider;
       respond(agentId, {
@@ -11596,12 +11654,35 @@ export class Session {
     );
   }
 
+  private async resolveScopedSwitchTarget(agentId: string): Promise<{
+    effectiveAgentId: string;
+    aliasAgentIds: string[];
+    pinRecipient: boolean;
+  }> {
+    const hasScope = this.authorization.hasScope();
+    const handoff = await this.agentMessages.resolveHandoffTarget(agentId);
+    const effectiveAgentId = handoff.resolvedAgentId;
+    if (hasScope && handoff.hopCount > 0) {
+      await this.scopeResolver.refresh();
+      if (!(await this.scopeResolver.allowsAgentId(effectiveAgentId))) {
+        throw new AgentHandoffScopeError(effectiveAgentId);
+      }
+    }
+    const predecessorIds = await this.agentMessages.listPredecessorAgentIds(effectiveAgentId);
+    const aliasAgentIds = Array.from(
+      new Set([...handoff.chain.slice(0, -1), ...predecessorIds]),
+    ).filter((id) => id !== effectiveAgentId);
+    return { effectiveAgentId, aliasAgentIds, pinRecipient: hasScope };
+  }
+
   // COMPAT(legacyCompoundProviderSwitch): added in v0.23.0, remove after 2027-06-27 once client
   // floor >= v0.23.0. Older apps switch and send the first prompt in one request.
   private async switchAgentProviderAndSend(
     agentId: string,
     msg: AgentProviderSwitchRequest & { text: string },
   ): Promise<{ deliveryStatus: "queued"; messageId: string } | undefined> {
+    const { effectiveAgentId, aliasAgentIds, pinRecipient } =
+      await this.resolveScopedSwitchTarget(agentId);
     const messageId = msg.messageId ?? uuidv4();
     const { prompt, uploadedImages, clientUploadedImages, attachments } = await resolveAgentPrompt({
       paseoHome: this.paseoHome,
@@ -11631,7 +11712,7 @@ export class Session {
     const identity = this.promptIdentity(this.accessSession?.promptAuthor());
     const enqueue = async (): Promise<void> => {
       await this.enqueueAgentMessage({
-        agentId,
+        agentId: effectiveAgentId,
         messageId,
         fingerprint,
         text: msg.text,
@@ -11639,43 +11720,50 @@ export class Session {
         identity,
         activeTurnBehavior: "queue",
         providerSwitch,
+        ...(pinRecipient ? { pinRecipient: true } : {}),
       });
     };
     if (msg.activeTurnBehavior === "queue") {
-      await this.messageReceipts.accept({ agentId, messageId, request, admit: enqueue });
-      await this.agentQueue.flush({ agentId });
+      await this.messageReceipts.accept({
+        agentId: effectiveAgentId,
+        ...(aliasAgentIds.length > 0 ? { aliasAgentIds } : {}),
+        messageId,
+        request,
+        admit: enqueue,
+      });
+      await this.agentQueue.flush({ agentId: effectiveAgentId });
       return { deliveryStatus: "queued", messageId };
     }
 
     let queued = false;
     const send = async (beforeDispatch: () => Promise<void>): Promise<"queued" | void> => {
-      const waiting = await this.agentMessages.list(agentId);
+      const waiting = await this.agentMessages.list(effectiveAgentId);
       if (waiting.items.length > 0) {
         // What already waits was written for the current provider, so it runs there first.
         await enqueue();
-        await this.agentQueue.flush({ agentId });
+        await this.agentQueue.flush({ agentId: effectiveAgentId });
         queued = true;
         return "queued";
       }
       await this.enforceAgentMessagePolicy({
-        agentId,
+        agentId: effectiveAgentId,
         text: msg.text,
         source: "user",
         activeTurnBehavior: msg.activeTurnBehavior,
         messageId,
         caller: identity?.caller,
       });
-      let targetAgentId = agentId;
+      let targetAgentId = effectiveAgentId;
       try {
         const sent = await this.agentMessages.sendDirect(
           {
-            recipientId: agentId,
+            recipientId: effectiveAgentId,
             prompt,
             uploadedImages,
             identity,
             messageId,
             fingerprint,
-            ...(this.authorization.hasScope() ? { pinRecipient: true } : {}),
+            ...(pinRecipient ? { pinRecipient: true } : {}),
           },
           (joined) => {
             targetAgentId = joined.recipientId;
@@ -11705,7 +11793,7 @@ export class Session {
         if (sent.disposition === "turn_started") {
           await waitForAgentRunStartWithTimeout(
             this.agentManager,
-            targetAgentId,
+            sent.resolvedAgentId ?? targetAgentId,
             sent.started,
             this.delivery.requestSignal,
           );
@@ -11722,7 +11810,13 @@ export class Session {
         throw error;
       }
     };
-    await this.messageReceipts.send({ agentId, messageId, request, send });
+    await this.messageReceipts.send({
+      agentId: effectiveAgentId,
+      ...(aliasAgentIds.length > 0 ? { aliasAgentIds } : {}),
+      messageId,
+      request,
+      send,
+    });
     return queued ? { deliveryStatus: "queued", messageId } : undefined;
   }
 
@@ -11739,6 +11833,7 @@ export class Session {
     activeTurnBehavior: AgentMessageBehavior;
     sessionMode?: string;
     providerSwitch?: QueuedProviderSwitch;
+    pinRecipient?: boolean;
   }): Promise<AgentMessageReceipt> {
     const { agentId, messageId, text, identity, sender, activeTurnBehavior } = input;
     await this.enforceAgentMessagePolicy({
@@ -11774,6 +11869,7 @@ export class Session {
       activeTurnBehavior,
       sessionMode: input.sessionMode,
       providerSwitch: input.providerSwitch,
+      ...(input.pinRecipient ? { pinRecipient: true } : {}),
       clearPendingPermissions: false,
     });
     void receipt.dispatched.catch((error) => {
@@ -12039,15 +12135,15 @@ export class Session {
     requestedAgentId: string,
     handoff: { resolvedAgentId: string; hopCount: number },
     messageReceipt: AgentMessageReceipt | undefined,
+    directForwarding?: { resolvedAgentId?: string; hopCount?: number },
   ): void {
+    const route = messageReceipt ?? directForwarding;
     const extraHops =
-      messageReceipt?.resolvedAgentId && messageReceipt.resolvedAgentId !== handoff.resolvedAgentId
-        ? (messageReceipt.hopCount ?? 1)
+      route?.resolvedAgentId && route.resolvedAgentId !== handoff.resolvedAgentId
+        ? (route.hopCount ?? 1)
         : 0;
     const finalResolvedAgentId =
-      extraHops > 0 && messageReceipt?.resolvedAgentId
-        ? messageReceipt.resolvedAgentId
-        : handoff.resolvedAgentId;
+      extraHops > 0 && route?.resolvedAgentId ? route.resolvedAgentId : handoff.resolvedAgentId;
     const totalHops = handoff.hopCount + extraHops;
     const projectedReceipt = messageReceipt
       ? (() => {
@@ -12179,6 +12275,7 @@ export class Session {
       const promptAuthor = msg.sourceAgentId ? undefined : this.accessSession?.promptAuthor();
       const identity = this.promptIdentity(promptAuthor, msg.sourceAgentId);
       let messageReceipt: AgentMessageReceipt | undefined;
+      let directForwarding: { resolvedAgentId?: string; hopCount?: number } | undefined;
       const enqueue = async () => {
         const unarchive = !hasNonHumanSource && msg.unarchive !== false;
         const storedRecipient = unarchive ? null : await this.agentStorage.get(agentId);
@@ -12289,12 +12386,24 @@ export class Session {
           return;
         }
         if (result.disposition === "turn_started") {
+          const effectiveWaitId = result.resolvedAgentId ?? agentId;
+          if (result.resolvedAgentId && result.resolvedAgentId !== agentId) {
+            directForwarding = {
+              resolvedAgentId: result.resolvedAgentId,
+              hopCount: result.hopCount,
+            };
+          }
           await waitForAgentRunStartWithTimeout(
             this.agentManager,
-            agentId,
+            effectiveWaitId,
             result.started,
             this.delivery.requestSignal,
           );
+        } else if (result.resolvedAgentId && result.resolvedAgentId !== agentId) {
+          directForwarding = {
+            resolvedAgentId: result.resolvedAgentId,
+            hopCount: result.hopCount,
+          };
         }
       };
       if (this.shouldQueueSendAgentMessage(msg, hasNonHumanSource)) {
@@ -12322,7 +12431,13 @@ export class Session {
         await send(async () => {});
       }
 
-      this.emitSendAgentMessageAccepted(msg.requestId, requestedAgentId, handoff, messageReceipt);
+      this.emitSendAgentMessageAccepted(
+        msg.requestId,
+        requestedAgentId,
+        handoff,
+        messageReceipt,
+        directForwarding,
+      );
     } catch (error) {
       this.handleSendAgentMessageError(msg.requestId, resolved.agentId, error);
     }

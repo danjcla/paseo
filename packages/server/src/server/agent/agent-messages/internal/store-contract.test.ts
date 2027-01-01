@@ -1009,6 +1009,35 @@ describe.each(adapters)("AgentMessageQueueStore contract ($name)", (adapter) => 
     });
     expect((await store.listPredecessorAgentIds("succ")).sort()).toEqual(["pred", "root", "side"]);
   });
+
+  test("migrateQueuedForBoundPredecessor skipConflicts preserves both conflicting rows while migrating others", async () => {
+    const { store } = await adapter.create();
+    await store.enqueue(makeInput({ recipientId: "pred", id: "c-disp", fingerprint: "fp-a" }));
+    await store.markDispatching("pred", ["c-disp"], "2027-01-01T00:00:00.000Z");
+    await store.enqueue(makeInput({ recipientId: "succ", id: "c-disp", fingerprint: "fp-b" }));
+    await store.enqueue(makeInput({ recipientId: "pred", id: "ok-move", fingerprint: "fp-ok" }));
+    const bound = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      handoffId: "h-skip-conflict",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:01.000Z",
+    });
+    expect(bound.ok).toBe(true);
+    await store.revertDispatching("pred", ["c-disp"]);
+
+    await expect(store.migrateQueuedForBoundPredecessor("pred")).rejects.toThrow(
+      "handoff_migration_fingerprint_conflict",
+    );
+    const migrated = await store.migrateQueuedForBoundPredecessor("pred", { skipConflicts: true });
+    expect(migrated).toMatchObject({
+      targetAgentId: "succ",
+      conflictedIds: ["c-disp"],
+    });
+    expect((await store.listByRecipient("pred")).map((r) => r.id)).toEqual(["c-disp"]);
+    expect((await store.listByRecipient("succ")).map((r) => r.id)).toEqual(["c-disp", "ok-move"]);
+    expect((await store.listByRecipient("succ"))[0]?.fingerprint).toBe("fp-b");
+  });
 });
 
 describe("createSqliteAgentMessageQueueStore persistence & schema", () => {

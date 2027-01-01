@@ -128,12 +128,23 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
   function migrateQueuedItemsSync(
     predecessorAgentId: string,
     targetAgentId: string,
-  ): { migratedRecords: PersistedQueuedMessage[]; deduplicatedIds: string[] } {
-    if (predecessorAgentId === targetAgentId) return { migratedRecords: [], deduplicatedIds: [] };
+    skipConflicts = false,
+  ): {
+    migratedRecords: PersistedQueuedMessage[];
+    deduplicatedIds: string[];
+    conflictedIds: string[];
+  } {
+    if (predecessorAgentId === targetAgentId) {
+      return { migratedRecords: [], deduplicatedIds: [], conflictedIds: [] };
+    }
     const predState = queues.get(predecessorAgentId);
-    if (!predState) return { migratedRecords: [], deduplicatedIds: [] };
+    if (!predState) {
+      return { migratedRecords: [], deduplicatedIds: [], conflictedIds: [] };
+    }
     const queued = predState.items.filter((item) => item.state === "queued");
-    if (queued.length === 0) return { migratedRecords: [], deduplicatedIds: [] };
+    if (queued.length === 0) {
+      return { migratedRecords: [], deduplicatedIds: [], conflictedIds: [] };
+    }
 
     const targetState = queues.get(targetAgentId) ?? createEmptyRecipientQueueState();
     const targetItems = targetState.items.map(cloneQueuedMessage);
@@ -141,6 +152,7 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     let nextSeq = targetState.nextSeq;
     const migratedRecords: PersistedQueuedMessage[] = [];
     const deduplicatedIds: string[] = [];
+    const conflictedIds: string[] = [];
     const remainingPredItems: PersistedQueuedMessage[] = [];
 
     for (const item of predState.items) {
@@ -151,6 +163,11 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
       const existing = targetById.get(item.id);
       if (existing) {
         if (existing.fingerprint !== item.fingerprint) {
+          if (skipConflicts) {
+            conflictedIds.push(item.id);
+            remainingPredItems.push(cloneQueuedMessage(item));
+            continue;
+          }
           throw new Error("handoff_migration_fingerprint_conflict");
         }
         deduplicatedIds.push(item.id);
@@ -170,7 +187,7 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
 
     queues.set(predecessorAgentId, { nextSeq: predState.nextSeq, items: remainingPredItems });
     queues.set(targetAgentId, { nextSeq, items: targetItems });
-    return { migratedRecords, deduplicatedIds };
+    return { migratedRecords, deduplicatedIds, conflictedIds };
   }
 
   async function mutate<Result>(
@@ -401,19 +418,29 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     resolveHandoffTarget: (agentId) => runExclusive(async () => resolveHandoffTargetSync(agentId)),
     listPredecessorAgentIds: (agentId) =>
       runExclusive(async () => listPredecessorAgentIdsSync(agentId)),
-    async migrateQueuedForBoundPredecessor(predecessorAgentId) {
+    async migrateQueuedForBoundPredecessor(predecessorAgentId, options) {
       assertValidRecipientId(predecessorAgentId);
+      const skipConflicts = Boolean(options?.skipConflicts);
       return runExclusive(async () => {
         const resolved = resolveHandoffTargetSync(predecessorAgentId);
         if (resolved.hopCount === 0) return null;
-        if (hasMigrationFingerprintConflictSync(predecessorAgentId, resolved.resolvedAgentId)) {
+        if (
+          !skipConflicts &&
+          hasMigrationFingerprintConflictSync(predecessorAgentId, resolved.resolvedAgentId)
+        ) {
           throw new Error("handoff_migration_fingerprint_conflict");
         }
-        const { migratedRecords, deduplicatedIds } = migrateQueuedItemsSync(
+        const { migratedRecords, deduplicatedIds, conflictedIds } = migrateQueuedItemsSync(
           predecessorAgentId,
           resolved.resolvedAgentId,
+          skipConflicts,
         );
-        return { targetAgentId: resolved.resolvedAgentId, migratedRecords, deduplicatedIds };
+        return {
+          targetAgentId: resolved.resolvedAgentId,
+          migratedRecords,
+          deduplicatedIds,
+          conflictedIds,
+        };
       });
     },
   };

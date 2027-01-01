@@ -2669,15 +2669,14 @@ function createToolCatalog(
             targetAgentId: agentId,
           }) ?? false)
         : false;
-      function computeToolForwarding(receipt?: AgentMessageReceipt) {
+      const pinForCallerCeiling = sessionMode !== undefined;
+      function computeToolForwarding(route?: { resolvedAgentId?: string; hopCount?: number }) {
         const extraHops =
-          receipt?.resolvedAgentId && receipt.resolvedAgentId !== handoff.resolvedAgentId
-            ? (receipt.hopCount ?? 1)
+          route?.resolvedAgentId && route.resolvedAgentId !== handoff.resolvedAgentId
+            ? (route.hopCount ?? 1)
             : 0;
         const finalResolvedAgentId =
-          extraHops > 0 && receipt?.resolvedAgentId
-            ? receipt.resolvedAgentId
-            : handoff.resolvedAgentId;
+          extraHops > 0 && route?.resolvedAgentId ? route.resolvedAgentId : handoff.resolvedAgentId;
         const totalHops = handoff.hopCount + extraHops;
         return {
           finalResolvedAgentId,
@@ -2729,6 +2728,7 @@ function createToolCatalog(
           maxQueueWaitMs,
           originTransport,
           activeTurnBehavior: resolveQueuedBehavior(activeTurnBehavior, systemOrigin),
+          ...(pinForCallerCeiling ? { pinRecipient: true } : {}),
           unarchive: false,
         });
         if (systemOrigin) {
@@ -2755,6 +2755,7 @@ function createToolCatalog(
         source: undefined,
         sessionMode,
         activeTurnBehavior,
+        ...(pinForCallerCeiling ? { pinRecipient: true } : {}),
         logger: childLogger,
       }).catch((error) => {
         if (error instanceof AgentNotFoundError) {
@@ -2768,12 +2769,16 @@ function createToolCatalog(
         return formatReceiptResponse(dispatch.receipt);
       }
       const { disposition } = dispatch;
+      const forwarding = computeToolForwarding(dispatch);
       if (dispatch.disposition === "turn_started") {
-        await waitForAgentRunStartWithTimeout(agentManager, agentId, dispatch.started);
+        await waitForAgentRunStartWithTimeout(
+          agentManager,
+          forwarding.finalResolvedAgentId,
+          dispatch.started,
+        );
       }
-      const currentSnapshot = agentManager.getAgent(agentId);
+      const currentSnapshot = agentManager.getAgent(forwarding.finalResolvedAgentId);
 
-      const forwarding = computeToolForwarding();
       const responseData = {
         success: true,
         disposition,
