@@ -2232,4 +2232,139 @@ describe("daemon accounts & admission integration", () => {
       await owner.close();
     }
   }, 60_000);
+
+  test("partitions routed child sessions by parent session so distinct parents with different scopes never collide", async () => {
+    const home = await createTempDir("paseo-routed-parent-partition-");
+    const daemon = await bootDaemon();
+    const serverId = daemon.daemon.getServerId();
+    const wsUrl = `ws://127.0.0.1:${daemon.port}/ws`;
+    const treeDir = join(home, "tree");
+    const projectA = join(treeDir, "project-a");
+    const projectB = join(treeDir, "project-b");
+    const outsideDir = join(home, "outside");
+    await Promise.all([
+      mkdir(projectA, { recursive: true }),
+      mkdir(projectB, { recursive: true }),
+      mkdir(outsideDir, { recursive: true }),
+    ]);
+    await Promise.all([
+      writeFile(join(projectA, "a.txt"), "a"),
+      writeFile(join(projectB, "b.txt"), "b"),
+      writeFile(join(outsideDir, "outside.txt"), "outside"),
+    ]);
+
+    const owner = makeOwnerIpcClient(
+      daemon.ownerEndpoint!,
+      resolveDaemonVersion(import.meta.url),
+      "owner",
+    );
+    await owner.connect();
+
+    const listDir = (routed: Awaited<ReturnType<typeof openRoutedChannel>>, cwd: string) =>
+      routed.rpc({
+        type: "file_explorer_request",
+        cwd,
+        path: "",
+        mode: "list",
+      });
+    const expectDenied = async (
+      routed: Awaited<ReturnType<typeof openRoutedChannel>>,
+      cwd: string,
+    ) => {
+      const reply = await listDir(routed, cwd);
+      expect(reply.type).toBe("rpc_error");
+      expect(reply.payload.code).toBe("access_denied");
+    };
+
+    const sharedParentClientId = "cid_shared_parent_devices";
+    const parentCaps = {
+      [CLIENT_CAPS.deviceAuth]: true,
+      [CLIENT_CAPS.evolvableHelloRejection]: true,
+      [CLIENT_CAPS.ownedSubscriptions]: true,
+    };
+    const deviceA = makeDeviceKeyPair();
+    const deviceB = makeDeviceKeyPair();
+
+    const parentA = await openRawWsSession({
+      url: wsUrl,
+      hello: {
+        type: "hello",
+        protocolVersion: DAEMON_PROTOCOL_VERSION,
+        clientId: sharedParentClientId,
+        clientType: "browser",
+        capabilities: parentCaps,
+        device: { alg: "ed25519", publicKeyB64: deviceA.publicKeyB64, label: "Device A" },
+      },
+      secretKey: deviceA.secretKey,
+      expectedServerId: serverId,
+    });
+    let parentB: Awaited<ReturnType<typeof openRawWsSession>> | undefined;
+
+    try {
+      const policy = await parentA.rpc({ type: "access.policy.set.request", mode: "protected" });
+      expect(policy.type).toBe("access.policy.set.response");
+      const invite = await parentA.rpc({
+        type: "access.invitation.create.request",
+        targetKind: "existing_account",
+        targetAccountId: "owner",
+      });
+      expect(invite.type).toBe("access.invitation.create.response");
+
+      const afterParentA = await owner.listConnectedClients({ includeInternal: true });
+      const parentASessionId = afterParentA.sessions.find((s) => !s.isCurrentSession)!.sessionId;
+
+      parentB = await openRawWsSession({
+        url: wsUrl,
+        hello: {
+          type: "hello",
+          protocolVersion: DAEMON_PROTOCOL_VERSION,
+          clientId: sharedParentClientId,
+          clientType: "browser",
+          capabilities: parentCaps,
+          invite: invite.payload.token,
+          device: { alg: "ed25519", publicKeyB64: deviceB.publicKeyB64, label: "Device B" },
+        },
+        secretKey: deviceB.secretKey,
+        expectedServerId: serverId,
+      });
+      const afterParentB = await owner.listConnectedClients({ includeInternal: true });
+      const parentBSessionId = afterParentB.sessions.find(
+        (s) => !s.isCurrentSession && s.sessionId !== parentASessionId,
+      )!.sessionId;
+      expect(parentBSessionId).not.toBe(parentASessionId);
+
+      // Give parentA a narrow scope and parentB a broader scope.
+      await owner.setAccessSessionScope(parentASessionId, { pathPrefixes: [projectA] });
+      await owner.setAccessSessionScope(parentBSessionId, { pathPrefixes: [treeDir] });
+
+      // Both routed children share the exact same clientId, so DaemonLinkEndpoint hashes both to the same link clientId.
+      const routedA = await openRoutedChannel(parentA, "ch-a", "cid_same_child");
+      expect((await listDir(routedA, projectA)).type).toBe("file_explorer_response");
+      await expectDenied(routedA, projectB);
+
+      const routedB = await openRoutedChannel(parentB, "ch-b", "cid_same_child");
+      const afterBoth = await owner.listConnectedClients({ includeInternal: true });
+      const viaSessions = afterBoth.sessions.filter((s) => s.transport === "via");
+      expect(viaSessions).toHaveLength(2);
+      expect(viaSessions.map((s) => s.viaSessionId).sort()).toEqual(
+        [parentASessionId, parentBSessionId].sort(),
+      );
+
+      // routedB gets parentB's broader scope, while routedA remains bound to parentA's narrower scope.
+      expect((await listDir(routedB, projectB)).type).toBe("file_explorer_response");
+      await expectDenied(routedB, outsideDir);
+      await expectDenied(routedA, projectB);
+
+      // Updating parentA reaches routedA without affecting routedB.
+      await owner.setAccessSessionScope(parentASessionId, { pathPrefixes: [outsideDir] });
+      await expectDenied(routedA, projectA);
+      expect((await listDir(routedA, outsideDir)).type).toBe("file_explorer_response");
+      expect((await listDir(routedB, projectB)).type).toBe("file_explorer_response");
+      await expectDenied(routedB, outsideDir);
+    } finally {
+      parentA.ws.close();
+      parentB?.ws.close();
+      await owner.close();
+    }
+  }, 60_000);
 });

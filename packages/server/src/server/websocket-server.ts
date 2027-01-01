@@ -2576,6 +2576,7 @@ export class VoiceAssistantWebSocketServer {
       }),
     });
 
+    const viaSessionId = this.socketViaSessionIds.get(ws) ?? null;
     const base: SessionConnectionBase = {
       session,
       principalId: admission.principalId,
@@ -2595,6 +2596,7 @@ export class VoiceAssistantWebSocketServer {
         admission.authMethod ?? "unprotected",
         admission.credentialId,
         admission.provenDevice,
+        viaSessionId,
       ),
       clientId,
       clientType,
@@ -2603,7 +2605,7 @@ export class VoiceAssistantWebSocketServer {
       appVersion,
       clientCapabilities,
       connectedAt: new Date().toISOString(),
-      viaSessionId: this.socketViaSessionIds.get(ws) ?? null,
+      viaSessionId,
       lastIdentity: this.toConnectedClientIdentity(ws, identity),
       connectionLogger,
       sockets: new Set([ws]),
@@ -3020,6 +3022,7 @@ export class VoiceAssistantWebSocketServer {
       authMethod: admitted.authMethod ?? "unprotected",
       credentialId: admitted.credentialId,
       provenDevice: admitted.provenDevice,
+      viaSessionId: this.socketViaSessionIds.get(ws) ?? null,
     });
     const shouldCheckAdmit =
       !pluginRegistration &&
@@ -3681,6 +3684,7 @@ export class VoiceAssistantWebSocketServer {
       connection.authMethod,
       connection.credentialId,
       connection.provenDevice,
+      connection.viaSessionId,
     );
     if (!this.externalSessionsByKey.has(connection.sessionKey)) {
       this.externalSessionsByKey.set(connection.sessionKey, connection);
@@ -6279,6 +6283,7 @@ function admitHelloIdentity(input: {
   authMethod: SessionAuthMethod;
   credentialId: string | null | undefined;
   provenDevice: ProvenDeviceIdentity | undefined;
+  viaSessionId: string | null;
 }) {
   const routed = helloIsRouted(input.ws, input.message);
   const orderingDevice = orderingDeviceFor({
@@ -6296,6 +6301,7 @@ function admitHelloIdentity(input: {
       input.authMethod,
       input.credentialId,
       input.provenDevice,
+      input.viaSessionId,
     ),
   };
 }
@@ -6305,18 +6311,22 @@ function admitHelloIdentity(input: {
 // sockets that connected with it. Under an open policy a device can prove its key before it holds
 // a credential, so the proven key separates it from a socket that proved nothing: whatever the
 // session later becomes, such as the enrolled device, only sockets that proved the key share it.
+// Routed channels are likewise partitioned by their parent session so a resume under another
+// parent can never rebind a live socket to a different inherited scope.
 function sessionConnectionKey(
   principalId: string,
   clientId: string,
   authMethod: SessionAuthMethod,
   credentialId: string | null | undefined,
   provenDevice: ProvenDeviceIdentity | undefined,
+  viaSessionId: string | null = null,
 ): string {
   const trustScope =
     authMethod === "local_credential" || authMethod === "hub" ? authMethod : "remote";
   return JSON.stringify([
     principalId,
     trustScope,
+    viaSessionId,
     clientId,
     credentialId ?? null,
     provenDevice?.publicKeyB64 ?? null,

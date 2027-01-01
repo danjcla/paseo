@@ -1171,6 +1171,117 @@ test("a rejecting close on a bare connection after native write deadline stays f
   }
 });
 
+test("a deadline close retry still completes if the RPC send settles between a rejected close and the retry", async () => {
+  const capabilities = [...CAPABILITIES, "session.archive", "session.unarchive"] as const;
+  const archiveStarted = Promise.withResolvers<void>();
+  const releaseSend = Promise.withResolvers<void>();
+  const firstCloseRejected = Promise.withResolvers<void>();
+  const secondCloseStarted = Promise.withResolvers<void>();
+  const releaseSecondClose = Promise.withResolvers<void>();
+  let closeCalls = 0;
+  const closeError = new Error("Transient close failure");
+  const older = createProviderHarness({
+    capabilities,
+    async handleInput(input, emit) {
+      if (input.type === "session.archive") {
+        // Reply arrives before send() finishes so only send() keeps completeOnConnection pending.
+        emit({ type: "request.completed", requestId: input.requestId });
+        return true;
+      }
+      return false;
+    },
+  });
+  const newer = createProviderHarness({
+    capabilities,
+    async handleInput(input, emit) {
+      if (input.type !== "session.unarchive") return false;
+      emit({ type: "request.completed", requestId: input.requestId });
+      return true;
+    },
+  });
+  let connected = false;
+  const registration: ProviderRegistration = {
+    ...older.registration,
+    async connect(options) {
+      if (connected) return newer.registration.connect(options);
+      connected = true;
+      const original = await older.registration.connect(options);
+      return {
+        ...original,
+        async send(input) {
+          if (input.type === "session.archive") {
+            await original.send(input);
+            archiveStarted.resolve();
+            await releaseSend.promise;
+            return;
+          }
+          await original.send(input);
+        },
+        async close() {
+          closeCalls += 1;
+          if (closeCalls === 1) {
+            firstCloseRejected.resolve();
+            throw closeError;
+          }
+          secondCloseStarted.resolve();
+          await releaseSecondClose.promise;
+          await original.close();
+        },
+      };
+    },
+  };
+  const logger = createTestLogger();
+  const warn = vi.spyOn(logger, "warn");
+  const registry = new PluginAgentClientRegistry(logger, {
+    nativeWriteDeadlineMs: 80,
+    nativeWriteCloseRetryMs: 40,
+  });
+  registry.replace([registration]);
+  const definition = registry.definitions()[registration.id]!;
+  const first = definition.createClient(logger, {});
+  const replacement = definition.createClient(logger, {});
+  const handle = {
+    provider: registration.id,
+    sessionId: 'plugin:{"version":1,"data":{"token":"saved"}}',
+  };
+  const archiveAbort = new AbortController();
+  const archive = first.archiveNativeSession!(handle, { signal: archiveAbort.signal });
+  void archive.catch(() => undefined);
+  try {
+    await archiveStarted.promise;
+    archiveAbort.abort(new Error("Caller timed out"));
+    await expect(archive).rejects.toThrow("Caller timed out");
+    first.retire!();
+
+    await firstCloseRejected.promise;
+    await expect.poll(() => warn.mock.calls.length).toBeGreaterThan(0);
+
+    // Settling the RPC send after the rejected deadline close must not cancel the scheduled retry.
+    releaseSend.resolve();
+    await secondCloseStarted.promise;
+
+    const fencedAbort = new AbortController();
+    const fencedRestore = replacement.unarchiveNativeSession!(handle, {
+      signal: fencedAbort.signal,
+    });
+    const fencedRejected = expect(fencedRestore).rejects.toThrow("Still fenced");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    fencedAbort.abort(new Error("Still fenced"));
+    await fencedRejected;
+    expect(newer.inputs).toEqual([]);
+
+    releaseSecondClose.resolve();
+    expect(closeCalls).toBe(2);
+    await expect(replacement.unarchiveNativeSession!(handle)).resolves.toBe(true);
+    expect(newer.inputs.map((input) => input.type)).toEqual(["session.unarchive"]);
+  } finally {
+    archiveAbort.abort();
+    releaseSend.resolve();
+    releaseSecondClose.resolve();
+    await registry.shutdown().catch(() => undefined);
+  }
+});
+
 test("retried session close waits for its original connection even after replacement", async () => {
   const older = createProviderHarness({
     async handleInput(input, emit) {

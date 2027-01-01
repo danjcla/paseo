@@ -283,6 +283,11 @@ class ProviderRuntime {
   private readonly sessionRequests = new Map<string, string>();
   private readonly pendingOpenDescendants = new Map<string, PendingOpenDescendantState>();
   private readonly nativeWriteTimers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly deadlineRetiringConnections = new WeakSet<ProviderConnection>();
+  private readonly connectionCloseRetryTimers = new Map<
+    ProviderConnection,
+    ReturnType<typeof setTimeout>
+  >();
   private activeNativeWrites = 0;
   private readonly pendingOpenDescendantsByRoot = new Map<
     ProviderRuntimeSession,
@@ -658,44 +663,26 @@ class ProviderRuntime {
     if (existing) return existing;
     this.activeNativeWrites += 1;
     const operation = (async () => {
-      let settled = false;
+      let rpcSettled = false;
       let deadlineFired = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const clearTimer = () => {
-        if (!timer) return;
-        clearTimeout(timer);
-        this.nativeWriteTimers.delete(timer);
-        timer = undefined;
-      };
-      const scheduleCloseAttempt = (delayMs: number) => {
-        clearTimer();
-        if (settled || this.closed || !this.connectionRetirements.has(connection)) return;
-        const next = setTimeout(() => {
-          this.nativeWriteTimers.delete(next);
-          if (timer === next) timer = undefined;
-          if (settled || this.closed || !this.connectionRetirements.has(connection)) return;
-          deadlineFired = true;
-          void this.closeConnection(
-            connection,
-            new Error(`Provider native ${input.type} timed out`),
-          ).catch((error: unknown) => {
-            this.onNativeWriteCloseError?.(error);
-            if (!settled && !this.closed && this.connectionRetirements.has(connection)) {
-              scheduleCloseAttempt(this.nativeWriteCloseRetryMs);
-            }
-          });
-        }, delayMs);
-        (next as unknown as { unref?: () => void }).unref?.();
-        timer = next;
-        this.nativeWriteTimers.add(next);
-      };
-      scheduleCloseAttempt(this.nativeWriteDeadlineMs);
+      const deadlineTimer = setTimeout(() => {
+        this.nativeWriteTimers.delete(deadlineTimer);
+        if (rpcSettled || this.closed || !this.connectionRetirements.has(connection)) return;
+        deadlineFired = true;
+        this.retireConnectionWithRetry(
+          connection,
+          new Error(`Provider native ${input.type} timed out`),
+        );
+      }, this.nativeWriteDeadlineMs);
+      (deadlineTimer as unknown as { unref?: () => void }).unref?.();
+      this.nativeWriteTimers.add(deadlineTimer);
       try {
         // Cancelling a caller's wait does not stop the native write.
         await this.completeOnConnection(connection, input);
       } finally {
-        settled = true;
-        clearTimer();
+        rpcSettled = true;
+        clearTimeout(deadlineTimer);
+        this.nativeWriteTimers.delete(deadlineTimer);
         if (deadlineFired || this.isConnectionClosing(connection) || this.closed) {
           await this.waitForConnectionRetirement(connection);
         }
@@ -717,10 +704,42 @@ class ProviderRuntime {
     this.generation += 1;
     for (const timer of this.nativeWriteTimers) clearTimeout(timer);
     this.nativeWriteTimers.clear();
+    for (const timer of this.connectionCloseRetryTimers.values()) clearTimeout(timer);
+    this.connectionCloseRetryTimers.clear();
     // A plugin's status hook can outlive shutdown.
     this.listingConnect = null;
     this.closePromise = this.closeConnections();
     return this.closePromise;
+  }
+
+  private clearConnectionCloseRetryTimer(connection: ProviderConnection): void {
+    const retryTimer = this.connectionCloseRetryTimers.get(connection);
+    if (!retryTimer) return;
+    clearTimeout(retryTimer);
+    this.connectionCloseRetryTimers.delete(connection);
+  }
+
+  private retireConnectionWithRetry(connection: ProviderConnection, error: Error): void {
+    if (this.deadlineRetiringConnections.has(connection)) return;
+    if (this.closed || !this.connectionRetirements.has(connection)) return;
+    this.deadlineRetiringConnections.add(connection);
+    const attemptClose = () => {
+      if (this.closed || !this.connectionRetirements.has(connection)) return;
+      void this.closeConnection(connection, error).catch((closeError: unknown) => {
+        this.onNativeWriteCloseError?.(closeError);
+        if (this.closed || !this.connectionRetirements.has(connection)) return;
+        this.clearConnectionCloseRetryTimer(connection);
+        const retryTimer = setTimeout(() => {
+          if (this.connectionCloseRetryTimers.get(connection) === retryTimer) {
+            this.connectionCloseRetryTimers.delete(connection);
+          }
+          attemptClose();
+        }, this.nativeWriteCloseRetryMs);
+        (retryTimer as unknown as { unref?: () => void }).unref?.();
+        this.connectionCloseRetryTimers.set(connection, retryTimer);
+      });
+    };
+    attemptClose();
   }
 
   private async closeConnections(): Promise<void> {
@@ -955,6 +974,7 @@ class ProviderRuntime {
   private retireConnection(connection: ProviderConnection, error?: Error): void {
     const retirement = this.connectionRetirements.get(connection);
     if (!retirement) return;
+    this.clearConnectionCloseRetryTimer(connection);
     this.beginConnectionClose(connection, error);
     this.connectionSubscriptions.get(connection)?.();
     this.connectionSubscriptions.delete(connection);
