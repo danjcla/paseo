@@ -533,7 +533,9 @@ function bindHandoffInTransaction(
     boundAt,
     successorArchived,
     expectedTargetAgentId,
+    skipIds,
   } = input;
+  const skipIdSet = skipIds?.length ? new Set(skipIds) : undefined;
 
   const existingRow = sql.get<HandoffLinkRow>(
     "SELECT predecessor_agent_id, successor_agent_id, handoff_id, epoch, bound_at " +
@@ -566,7 +568,12 @@ function bindHandoffInTransaction(
       };
     }
     if (
-      hasMigrationFingerprintConflict(sql, predecessorAgentId, targetResolution.resolvedAgentId)
+      hasMigrationFingerprintConflict(
+        sql,
+        predecessorAgentId,
+        targetResolution.resolvedAgentId,
+        skipIdSet,
+      )
     ) {
       return {
         ok: false,
@@ -578,6 +585,8 @@ function bindHandoffInTransaction(
       sql,
       predecessorAgentId,
       targetResolution.resolvedAgentId,
+      false,
+      skipIdSet,
     );
     return {
       ok: true,
@@ -635,7 +644,7 @@ function bindHandoffInTransaction(
       error: "Resolved handoff target changed concurrently",
     };
   }
-  if (hasMigrationFingerprintConflict(sql, predecessorAgentId, targetAgentId)) {
+  if (hasMigrationFingerprintConflict(sql, predecessorAgentId, targetAgentId, skipIdSet)) {
     return {
       ok: false,
       errorCode: "INVALID_HANDOFF",
@@ -657,6 +666,8 @@ function bindHandoffInTransaction(
     sql,
     predecessorAgentId,
     targetAgentId,
+    false,
+    skipIdSet,
   );
   return {
     ok: true,

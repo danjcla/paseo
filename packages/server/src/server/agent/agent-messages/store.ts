@@ -74,6 +74,8 @@ export interface BindHandoffStoreInput {
   successorArchived?: boolean;
   /** Expected resolved target checked atomically against the store before binding or migrating. */
   expectedTargetAgentId?: string;
+  /** Message IDs to leave untouched on the predecessor (e.g. unresolved successor tombstones). */
+  skipIds?: readonly string[];
 }
 
 export type BindHandoffStoreResult =

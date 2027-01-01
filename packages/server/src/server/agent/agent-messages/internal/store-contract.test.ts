@@ -1078,6 +1078,69 @@ describe.each(adapters)("AgentMessageQueueStore contract ($name)", (adapter) => 
       "skip-tomb",
     ]);
   });
+
+  test("bindHandoff honors skipIds on both fresh bind and idempotent retry", async () => {
+    const { store } = await adapter.create();
+    await store.enqueue(makeInput({ recipientId: "bp", id: "skip-fresh", fingerprint: "fp-s" }));
+    await store.enqueue(makeInput({ recipientId: "bp", id: "move-fresh", fingerprint: "fp-m" }));
+    await store.enqueue(makeInput({ recipientId: "bp", id: "skip-retry", fingerprint: "fp-r" }));
+    await store.markDispatching("bp", ["skip-retry"], "2027-01-01T00:00:00.500Z");
+    await store.enqueue(makeInput({ recipientId: "bs", id: "skip-fresh", fingerprint: "fp-c" }));
+    await store.enqueue(makeInput({ recipientId: "bs", id: "skip-retry", fingerprint: "fp-r" }));
+
+    const fresh = await store.bindHandoff({
+      predecessorAgentId: "bp",
+      successorAgentId: "bs",
+      handoffId: "h-skip-bind",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:01.000Z",
+      skipIds: ["skip-fresh"],
+    });
+    expect(fresh.ok).toBe(true);
+    if (!fresh.ok) throw new Error("expected bind success");
+    expect(fresh.idempotent).toBe(false);
+    expect(fresh.migratedRecords.map((r) => r.id)).toEqual(["move-fresh"]);
+    expect(fresh.deduplicatedIds).toEqual([]);
+    expect((await store.listByRecipient("bp")).map((r) => r.id).sort()).toEqual([
+      "skip-fresh",
+      "skip-retry",
+    ]);
+
+    // Revert skip-retry to queued on bp; retry with skipIds must NOT deduplicate/delete it.
+    await store.revertDispatching("bp", ["skip-retry"]);
+    const retrySkipped = await store.bindHandoff({
+      predecessorAgentId: "bp",
+      successorAgentId: "bs",
+      handoffId: "h-skip-bind",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:02.000Z",
+      skipIds: ["skip-fresh", "skip-retry"],
+    });
+    expect(retrySkipped.ok).toBe(true);
+    if (!retrySkipped.ok) throw new Error("expected retry success");
+    expect(retrySkipped.idempotent).toBe(true);
+    expect(retrySkipped.migratedRecords).toEqual([]);
+    expect(retrySkipped.deduplicatedIds).toEqual([]);
+    expect((await store.listByRecipient("bp")).map((r) => r.id).sort()).toEqual([
+      "skip-fresh",
+      "skip-retry",
+    ]);
+
+    // Once skip-retry leaves skipIds, the idempotent retry deduplicates it cleanly.
+    const retryUnprotected = await store.bindHandoff({
+      predecessorAgentId: "bp",
+      successorAgentId: "bs",
+      handoffId: "h-skip-bind",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:03.000Z",
+      skipIds: ["skip-fresh"],
+    });
+    expect(retryUnprotected.ok).toBe(true);
+    if (!retryUnprotected.ok) throw new Error("expected retry success");
+    expect(retryUnprotected.idempotent).toBe(true);
+    expect(retryUnprotected.deduplicatedIds).toEqual(["skip-retry"]);
+    expect((await store.listByRecipient("bp")).map((r) => r.id)).toEqual(["skip-fresh"]);
+  });
 });
 
 describe("createSqliteAgentMessageQueueStore persistence & schema", () => {

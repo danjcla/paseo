@@ -755,3 +755,45 @@ test("schedule scope requires both stored and terminal targets and filters histo
     await daemon?.close();
   }
 }, 45_000);
+
+test("bindAgentHandoff rejects binding through an active intermediate to an archived terminal", async () => {
+  const cwd = await createTempDir("agent-handoff-archived-terminal-");
+  let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+  let client: DaemonClient | undefined;
+  try {
+    daemon = await createTestPaseoDaemon({
+      paseoHomeRoot: path.join(cwd, "home"),
+      workDir: path.join(cwd, "static"),
+      cleanup: false,
+      pluginsEnabled: false,
+      agentClients: { codex: createTestAgentClient("codex") },
+    });
+    client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    await client.connect();
+
+    const pred = await client.createAgent({ config: { provider: "codex", cwd } });
+    const mid = await client.createAgent({ config: { provider: "codex", cwd } });
+    const term = await client.createAgent({ config: { provider: "codex", cwd } });
+
+    const boundMid = await client.bindAgentHandoff({
+      predecessorAgentId: mid.id,
+      successorAgentId: term.id,
+      handoffId: "h-e2e-mid-term",
+      epoch: 1,
+    });
+    expect(boundMid.ok).toBe(true);
+
+    await client.archiveAgent(term.id);
+
+    const refused = await client.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: mid.id,
+      handoffId: "h-e2e-pred-mid-archived-term",
+      epoch: 1,
+    });
+    expect(refused).toMatchObject({ ok: false, errorCode: "INVALID_HANDOFF" });
+  } finally {
+    await client?.close();
+    await daemon?.close();
+  }
+}, 45_000);

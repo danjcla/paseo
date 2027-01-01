@@ -220,7 +220,9 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
       boundAt,
       successorArchived,
       expectedTargetAgentId,
+      skipIds,
     } = input;
+    const skipIdSet = skipIds?.length ? new Set(skipIds) : undefined;
 
     const existing = links.get(predecessorAgentId);
     if (existing) {
@@ -248,7 +250,11 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
         };
       }
       if (
-        hasMigrationFingerprintConflictSync(predecessorAgentId, targetResolution.resolvedAgentId)
+        hasMigrationFingerprintConflictSync(
+          predecessorAgentId,
+          targetResolution.resolvedAgentId,
+          skipIdSet,
+        )
       ) {
         return {
           ok: false,
@@ -259,6 +265,8 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
       const { migratedRecords, deduplicatedIds } = migrateQueuedItemsSync(
         predecessorAgentId,
         targetResolution.resolvedAgentId,
+        false,
+        skipIdSet,
       );
       return {
         ok: true,
@@ -316,7 +324,7 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
         error: "Resolved handoff target changed concurrently",
       };
     }
-    if (hasMigrationFingerprintConflictSync(predecessorAgentId, targetAgentId)) {
+    if (hasMigrationFingerprintConflictSync(predecessorAgentId, targetAgentId, skipIdSet)) {
       return {
         ok: false,
         errorCode: "INVALID_HANDOFF",
@@ -334,6 +342,8 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     const { migratedRecords, deduplicatedIds } = migrateQueuedItemsSync(
       predecessorAgentId,
       targetAgentId,
+      false,
+      skipIdSet,
     );
     return {
       ok: true,

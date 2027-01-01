@@ -5042,6 +5042,43 @@ export class Session {
     };
   }
 
+  private async resolveAndValidateBindTerminal(
+    successorAgentId: string,
+    scopedExpectedTarget: string | undefined,
+  ): Promise<
+    | { ok: true; terminalId: string; terminalArchived: boolean }
+    | { ok: false; errorCode: "HANDOFF_CYCLE" | "AGENT_NOT_FOUND"; error: string }
+  > {
+    let terminalId = scopedExpectedTarget;
+    if (terminalId === undefined) {
+      try {
+        terminalId = (await this.agentMessages.resolveHandoffTarget(successorAgentId))
+          .resolvedAgentId;
+      } catch {
+        return {
+          ok: false,
+          errorCode: "HANDOFF_CYCLE",
+          error: "Existing successor handoff chain contains a cycle or exceeds depth limit",
+        };
+      }
+    }
+    if (terminalId === successorAgentId) {
+      return { ok: true, terminalId, terminalArchived: false };
+    }
+    const [liveTerminal, storedTerminal] = await Promise.all([
+      Promise.resolve(this.agentManager.getAgent(terminalId)),
+      this.agentStorage.get(terminalId),
+    ]);
+    if ((!liveTerminal && !storedTerminal) || liveTerminal?.internal || storedTerminal?.internal) {
+      return {
+        ok: false,
+        errorCode: "AGENT_NOT_FOUND",
+        error: `Unknown terminal agent '${terminalId}'`,
+      };
+    }
+    return { ok: true, terminalId, terminalArchived: Boolean(storedTerminal?.archivedAt) };
+  }
+
   private async handleBindAgentHandoffRequest(
     msg: Extract<SessionInboundMessage, { type: "agent.handoff.bind.request" }>,
   ): Promise<void> {
@@ -5101,15 +5138,22 @@ export class Session {
     );
     if (!targetScope.ok) return;
 
+    const terminal = await this.resolveAndValidateBindTerminal(
+      successorAgentId,
+      targetScope.expectedTargetAgentId,
+    );
+    if (!terminal.ok) {
+      emitFailure(terminal.errorCode, terminal.error);
+      return;
+    }
+
     const result = await this.agentMessages.bindHandoff({
       predecessorAgentId,
       successorAgentId,
       handoffId,
       epoch,
-      successorArchived: agents.successorArchived,
-      ...(targetScope.expectedTargetAgentId !== undefined
-        ? { expectedTargetAgentId: targetScope.expectedTargetAgentId }
-        : {}),
+      successorArchived: agents.successorArchived || terminal.terminalArchived,
+      expectedTargetAgentId: terminal.terminalId,
     });
     if (!result.ok) {
       const redacted =
