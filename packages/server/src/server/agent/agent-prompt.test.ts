@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
+import { TestAgentStorage as AgentStorage } from "../test-utils/agent-storage.js";
 import { AgentManager } from "./agent-manager.js";
 import {
   AgentModeUnavailableError,
@@ -12,7 +13,6 @@ import {
   startAgentRun,
   waitForAgentRunStartWithTimeout,
 } from "./agent-prompt.js";
-import { AgentStorage } from "./agent-storage.js";
 import { ForegroundPromptStart } from "./agent-run-state.js";
 import type {
   AgentClient,
@@ -271,11 +271,9 @@ test("startAgentRun runs agent.prompt.before after out-of-band check and applies
         options: { plan_mode: true },
       };
     }),
-    setAgentMode: vi.fn(async () => {
-      order.push("setAgentMode");
-    }),
-    setAgentOptions: vi.fn(async () => {
-      order.push("setAgentOptions");
+    applyAgentConfig: vi.fn(async () => {
+      order.push("applyAgentConfig");
+      return null;
     }),
     streamAgent: vi.fn((_agentId: string, prompt: unknown) => {
       order.push("streamAgent");
@@ -289,9 +287,12 @@ test("startAgentRun runs agent.prompt.before after out-of-band check and applies
 
   const result = await startAgentRun(controller as never, "agt_1", "/steps", createTestLogger());
   expect(result.disposition).toBe("turn_started");
-  expect(order).toEqual(["hook", "setAgentMode", "setAgentOptions", "streamAgent"]);
+  expect(order).toEqual(["hook", "applyAgentConfig", "streamAgent"]);
   expect(seenPrompt).toBe("/steps --checked");
-  expect(controller.setAgentOptions).toHaveBeenCalledWith("agt_1", { plan_mode: true });
+  expect(controller.applyAgentConfig).toHaveBeenCalledWith("agt_1", {
+    modeId: "full-access",
+    providerOptions: { plan_mode: true },
+  });
 });
 
 test("startAgentRun skips agent.prompt.before for out-of-band commands and aborts when hook throws", async () => {

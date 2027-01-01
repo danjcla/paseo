@@ -37,7 +37,7 @@ const silent = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {
 export async function connectDaemonClient<TSession>(
   host: SyncTestHost<TSession>,
   session: TSession,
-  options: { validate?: boolean } = {},
+  options: { validate?: boolean; syncBackoff?: { initialMs: number; maxMs: number } } = {},
 ): Promise<DaemonClient> {
   const Client = options.validate === false ? DaemonClientCore : DaemonClient;
   const client = new Client({
@@ -47,7 +47,7 @@ export async function connectDaemonClient<TSession>(
     reconnect: { enabled: true, baseDelayMs: 60_000, maxDelayMs: 60_000 },
     livenessHeartbeat: false,
     logger: silent,
-    syncBackoff: { initialMs: 20, maxMs: 40 },
+    syncBackoff: options.syncBackoff ?? { initialMs: 20, maxMs: 40 },
   });
   await client.connect();
   return client;

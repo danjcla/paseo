@@ -1,4 +1,5 @@
 import type { WorkspaceDescriptorPayload } from "@getpaseo/protocol/messages";
+import { resolveWorkspaceIsolation } from "@getpaseo/protocol/workspace-isolation";
 import type { OutputSchema } from "../../output/index.js";
 
 export interface WorkspaceRow {
@@ -8,7 +9,7 @@ export interface WorkspaceRow {
   /** Who last set the title, and the names the workspace has had. In `--json` only. */
   titleSource?: WorkspaceDescriptorPayload["titleSource"];
   nameHistory?: WorkspaceDescriptorPayload["nameHistory"];
-  isolation: "local" | "worktree";
+  isolation: "local" | "worktree" | "managed";
   status: WorkspaceDescriptorPayload["status"];
   cwd: string;
   background: boolean;
@@ -38,11 +39,11 @@ export const workspaceWithBackgroundSchema: OutputSchema<WorkspaceRow> = {
 export function toWorkspaceRow(workspace: WorkspaceDescriptorPayload): WorkspaceRow {
   return {
     workspaceId: workspace.id,
-    project: workspace.projectDisplayName,
+    project: workspace.projectDisplayName ?? "No project",
     name: workspace.name,
     ...(workspace.titleSource ? { titleSource: workspace.titleSource } : {}),
     ...(workspace.nameHistory ? { nameHistory: workspace.nameHistory } : {}),
-    isolation: workspace.workspaceKind === "worktree" ? "worktree" : "local",
+    isolation: resolveWorkspaceIsolation(workspace),
     status: workspace.status,
     cwd: workspace.workspaceDirectory,
     background: workspace.background === true,

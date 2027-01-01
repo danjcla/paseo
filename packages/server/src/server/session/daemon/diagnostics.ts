@@ -23,7 +23,8 @@ export interface DaemonDiagnosticsOptions {
   daemonRuntimeConfig: DaemonRuntimeConfig | undefined;
   listAgents: () => ManagedAgent[];
   listProjects: () => Promise<PersistedProjectRecord[]>;
-  listWorkspaces: () => Promise<PersistedWorkspaceRecord[]>;
+  countWorkspaces: () => Promise<number>;
+  listActiveWorkspaces: () => Promise<PersistedWorkspaceRecord[]>;
   listProviderAvailability: () => Promise<ProviderAvailability[]>;
   getWebSocketRuntimeMetrics: () => DaemonWebSocketRuntimeDiagnosticSnapshot | null;
   getObservationMetrics?: () => Record<string, number>;
@@ -145,7 +146,7 @@ function collectProcessEntries(options: DaemonDiagnosticsOptions): DiagnosticEnt
 }
 
 function collectRuntimeConfigEntries(options: DaemonDiagnosticsOptions): DiagnosticEntry[] {
-  const relay = options.daemonRuntimeConfig?.getRelayConfig() ?? null;
+  const relay = options.daemonRuntimeConfig?.relay?.settings() ?? null;
   return [
     { label: "Listen", value: formatListenKind(options.daemonRuntimeConfig?.listen ?? null) },
     { label: "Relay enabled", value: relay ? String(relay.enabled) : "false" },
@@ -195,17 +196,17 @@ function collectAgentEntries(options: DaemonDiagnosticsOptions): DiagnosticEntry
 async function collectWorkspaceEntries(
   options: DaemonDiagnosticsOptions,
 ): Promise<DiagnosticEntry[]> {
-  const [projects, workspaces] = await Promise.all([
+  const [projects, activeWorkspaces, workspaceCount] = await Promise.all([
     options.listProjects(),
-    options.listWorkspaces(),
+    options.listActiveWorkspaces(),
+    options.countWorkspaces(),
   ]);
   const activeProjects = projects.filter((project) => !project.archivedAt);
-  const activeWorkspaces = workspaces.filter((workspace) => !workspace.archivedAt);
   return [
     { label: "Projects", value: `${activeProjects.length} active / ${projects.length} total` },
     {
       label: "Workspaces",
-      value: `${activeWorkspaces.length} active / ${workspaces.length} total`,
+      value: `${activeWorkspaces.length} active / ${workspaceCount} total`,
     },
     {
       label: "Workspaces by kind",
@@ -548,8 +549,8 @@ export function redactDiagnostic(
   let redacted = value;
   const sensitiveValues = [
     options?.daemonRuntimeConfig?.listen,
-    options?.daemonRuntimeConfig?.getRelayConfig()?.endpoint,
-    options?.daemonRuntimeConfig?.getRelayConfig()?.publicEndpoint,
+    options?.daemonRuntimeConfig?.relay?.settings()?.endpoint,
+    options?.daemonRuntimeConfig?.relay?.settings()?.publicEndpoint,
   ].filter((item): item is string => Boolean(item));
 
   for (const sensitive of sensitiveValues) {

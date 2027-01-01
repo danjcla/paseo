@@ -165,10 +165,8 @@ export function getSettingsDetailViewKey(view: SettingsView): string | null {
       return `provider:${view.serverId}:${view.providerId}`;
     case "project":
       return `project:${view.serverId}:${view.projectId}`;
-    case "plugin":
-      return `plugin:${view.serverId}:${view.pluginId}:${view.screenId ?? ""}`;
-    case "pluginListing":
-      return `pluginListing:${view.serverId}:${view.listingId}`;
+    case "agentProfile":
+      return `agentProfile:${view.serverId}:${view.profileId ?? "new"}`;
     case "root":
     case "section":
     case "host":

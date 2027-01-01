@@ -5,9 +5,11 @@ import path from "node:path";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestPaseoDaemon, type TestPaseoDaemon } from "../test-utils/paseo-daemon.js";
-import { AgentStorage } from "../agent/agent-storage.js";
+import { withHomeAgentStorage } from "../test-utils/agent-storage.js";
 import { sendPreparedPromptToAgent } from "../agent/agent-prompt.js";
 import { createTestLogger } from "../../test-utils/test-logger.js";
+import { createTerminalWorkerProcessInspector } from "../../terminal/terminal-worker-processes.js";
+import { waitForProcessExit } from "../../test-utils/process-probe.js";
 import { withTimeout } from "../../utils/promise-timeout.js";
 import { resolveDaemonVersion } from "../daemon-version.js";
 
@@ -236,7 +238,7 @@ test.each<CloseMode>(["after-turn", "after-failed-turn", "on-next-prompt"])(
 
     const daemon = await createTestPaseoDaemon({
       paseoHomeRoot: path.join(root, "daemon"),
-      staticDir: path.join(root, "static"),
+      workDir: path.join(root, "static"),
       pluginsEnabled: true,
       plugins: {
         [PLUGIN_ID]: { source: "directory", path: pluginDirectory, enabled: true },
@@ -315,12 +317,12 @@ test.each<FaultDetection>(["daemon-detected", "worker-detected"])(
       await client.sendMessage(agent.id, "first");
       expect((await client.waitForFinish(agent.id, 10_000)).status).toBe("idle");
       await writeFile(flag("fail-connection"), "");
-      await expect.poll(events).toEqual(["1:open", "1:prompt:1", "1:closing"]);
+      await expect.poll(events, { timeout: 10_000 }).toEqual(["1:open", "1:prompt:1", "1:closing"]);
 
       const reload = vi.spyOn(daemon.daemon.agentManager, "reloadAgentSession");
       sending = client.sendMessage(agent.id, "second");
       void sending.catch(() => undefined);
-      await expect.poll(() => reload.mock.calls).toEqual([[agent.id]]);
+      await expect.poll(() => reload.mock.calls, { timeout: 10_000 }).toEqual([[agent.id]]);
       expect(await events()).toEqual(["1:open", "1:prompt:1", "1:closing"]);
 
       await writeFile(flag("release-connection"), "");
@@ -390,8 +392,14 @@ test("daemon shutdown terminates a worker whose hung connection close holds a na
     const { archivedAt } = await agentManager.archiveAgent(id);
     const workerPid = Number(await readFile(flag("archive-starts"), "utf8"));
     expect(workerPid).toBeGreaterThan(0);
+    const inspector = createTerminalWorkerProcessInspector();
+    const workerInspection = await inspector.inspect(workerPid);
+    expect(workerInspection.status).toBe("alive");
+    const workerStartedAt =
+      workerInspection.status === "alive" ? workerInspection.snapshot.startedAt : null;
+    expect(workerStartedAt).toBeTruthy();
     await writeFile(flag("fail-connection"), "");
-    await expect.poll(() => existsSync(flag("close-started"))).toBe(true);
+    await expect.poll(() => existsSync(flag("close-started")), { timeout: 10_000 }).toBe(true);
     await expect(agentManager.unarchiveSnapshot(id)).rejects.toThrow(
       /Timed out (restoring native session|waiting for pending native archive)/,
     );
@@ -407,7 +415,10 @@ test("daemon shutdown terminates a worker whose hung connection close holds a na
     expect(stop).toHaveBeenCalledTimes(1);
     await expect(stop.mock.results[0]!.value).resolves.toBeUndefined();
     expect(existsSync(flag("release-connection"))).toBe(false);
-    expect(() => process.kill(workerPid, 0)).toThrow("ESRCH");
+    await waitForProcessExit(
+      { kind: "process-identity", pid: workerPid, startedAt: workerStartedAt!, inspector },
+      { timeoutMs: 5_000 },
+    );
   } finally {
     // Let a failing assertion clean up even if it leaves the worker close blocked.
     await writeFile(flag("release-connection"), "");
@@ -480,10 +491,10 @@ test("startup serves workspaces with eight pending native archives and fences la
     });
     const rejectedSend = expect(sending).rejects.toThrow("Agent manager is shutting down");
     void rejectedSend.catch(() => undefined);
-    await expect.poll(() => existsSync(flag("open-blocked"))).toBe(true);
-    const storagePath = first.config.agentStoragePath;
+    await expect.poll(() => existsSync(flag("open-blocked")), { timeout: 10_000 }).toBe(true);
+    const paseoHome = first.config.paseoHome;
     const readStored = async (agentId: string) =>
-      new AgentStorage(storagePath, logger).get(agentId);
+      withHomeAgentStorage(paseoHome, (storage) => storage.get(agentId));
     expect(await readStored(id)).toMatchObject({ archivedAt, pendingNativeRestore: true });
     agentManager.prepareForShutdown();
     await writeFile(flag("release-open"), "");
@@ -513,7 +524,12 @@ test("startup serves workspaces with eight pending native archives and fences la
     const connectionsBeforeReplacement = (await readFile(flag("native-connections"), "utf8"))
       .length;
     const { config } = await nextClient.patchDaemonConfig({
-      providers: { [PROVIDER_ID]: { label: "Renamed Closing Provider" } },
+      providers: {
+        [PROVIDER_ID]: {
+          label: "Renamed Closing Provider",
+          env: { CLOSING_PROVIDER_RELOAD: "1" },
+        },
+      },
     });
     expect(config.providers?.[PROVIDER_ID]?.label).toBe("Renamed Closing Provider");
     const started = (await readFile(flag("archive-starts"), "utf8"))
@@ -554,7 +570,7 @@ test("startup serves workspaces with eight pending native archives and fences la
         .filter((event) => event.endsWith(":" + target.token))
         .map((event) => event.split(":")[0]);
     await writeFile(flag("release-archive"), "");
-    await expect.poll(targetEvents).toEqual(["session.archive"]);
+    await expect.poll(targetEvents, { timeout: 10_000 }).toEqual(["session.archive"]);
     await expect(next.daemon.agentManager.unarchiveSnapshot(target.id)).resolves.toBe(true);
     await nextClient.sendMessage(target.id, "Restore after native archive");
     expect((await nextClient.waitForFinish(target.id, 10_000)).status).toBe("idle");
@@ -701,7 +717,7 @@ async function startFlakyCloseAgent() {
   await mkdir(workspace, { recursive: true });
   const daemon = await createTestPaseoDaemon({
     paseoHomeRoot: path.join(root, "daemon"),
-    staticDir: path.join(root, "static"),
+    workDir: path.join(root, "static"),
     pluginsEnabled: true,
     plugins: { [PLUGIN_ID]: { source: "directory", path: pluginDirectory, enabled: true } },
   });

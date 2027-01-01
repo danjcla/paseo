@@ -62,7 +62,9 @@ export function createDesktopWindowOwner<TNavigationTarget>(
           port.deliverNavigation(webContentsId, input.initialDeepLink);
         }
       },
-      onClosed: (webContentsId) => pendingProjects.delete(webContentsId),
+      onClosed: (webContentsId) => {
+        pendingProjects.delete(webContentsId);
+      },
     });
   };
 
@@ -84,7 +86,11 @@ export function createDesktopWindowOwner<TNavigationTarget>(
       const preferred = options?.preferredWindow;
       const windows = port.windows();
       const window =
-        (preferred && !preferred.isDestroyed() ? preferred : null) ??
+        (preferred &&
+        windows.some((candidate) => candidate.webContentsId === preferred.webContentsId) &&
+        !preferred.isDestroyed()
+          ? preferred
+          : null) ??
         port.focusedWindow() ??
         windows.find((candidate) => candidate.isVisible()) ??
         windows[0];

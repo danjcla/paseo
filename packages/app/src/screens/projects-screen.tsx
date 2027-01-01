@@ -3,17 +3,18 @@ import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import { ProjectIconView } from "@/components/project-icon-view";
-import { SettingsCard, SettingsDetailRow } from "@/components/settings";
+import { SettingsCard, SettingsItemRow } from "@/components/settings";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
 import { useProjects, type ProjectHostError } from "@/hooks/use-projects";
 import { useProjectIcons } from "@/projects/icons";
 import { createProjectIconTarget } from "@/projects/icon-target";
-import { openProjectSettings } from "@/navigation/settings-navigation";
 import type { ProjectHostEntry, ProjectSummary } from "@/utils/projects";
 
 interface ProjectsScreenProps {
   serverId: string;
-  onSelectProject?: () => void;
+  /** The project whose page is open beside this list, or null. */
+  selectedProjectId: string | null;
+  onOpenProject: (projectId: string) => void;
 }
 
 interface HostProject {
@@ -21,7 +22,11 @@ interface HostProject {
   host: ProjectHostEntry;
 }
 
-export default function ProjectsScreen({ serverId, onSelectProject }: ProjectsScreenProps) {
+export default function ProjectsScreen({
+  serverId,
+  selectedProjectId,
+  onOpenProject,
+}: ProjectsScreenProps) {
   const { t } = useTranslation();
   const { projects, hostErrors, isLoading } = useProjects();
   const hostProjects = useMemo<HostProject[]>(
@@ -75,7 +80,8 @@ export default function ProjectsScreen({ serverId, onSelectProject }: ProjectsSc
             project={project}
             host={host}
             iconDataUri={iconDataByProjectViewKey.get(project.viewKey) ?? null}
-            onSelectProject={onSelectProject}
+            selected={host.projectId === selectedProjectId}
+            onOpenProject={onOpenProject}
           />
         ))}
       </SettingsCard>
@@ -103,17 +109,17 @@ interface ProjectRowProps {
   project: ProjectSummary;
   host: ProjectHostEntry;
   iconDataUri: string | null;
-  onSelectProject?: () => void;
+  selected: boolean;
+  onOpenProject: (projectId: string) => void;
 }
 
-function ProjectRow({ project, host, iconDataUri, onSelectProject }: ProjectRowProps) {
+function ProjectRow({ project, host, iconDataUri, selected, onOpenProject }: ProjectRowProps) {
   const { t } = useTranslation();
   const { viewKey } = project;
   const { projectName } = host;
   const handleNavigate = useCallback(() => {
-    onSelectProject?.();
-    openProjectSettings(host.serverId, host.projectId);
-  }, [host.projectId, host.serverId, onSelectProject]);
+    onOpenProject(host.projectId);
+  }, [host.projectId, onOpenProject]);
 
   const leading = useMemo(
     () => (
@@ -129,10 +135,11 @@ function ProjectRow({ project, host, iconDataUri, onSelectProject }: ProjectRowP
   );
 
   return (
-    <SettingsDetailRow
+    <SettingsItemRow
       leading={leading}
       label={projectName}
       onPress={handleNavigate}
+      selected={selected}
       accessibilityLabel={t("settings.projectList.editProject", { projectName })}
       testID={`project-row-${viewKey}`}
     />

@@ -1,9 +1,12 @@
 import type { AgentSnapshotPayload, ProjectPlacementPayload } from "@getpaseo/protocol/messages";
-import { matchAgentIdQuery, scoreTextFields } from "@getpaseo/protocol/search/text-match";
+import { prepareTextFieldsMatcher } from "@getpaseo/protocol/search/text-match";
+import type { PersistedWorkspaceRecord } from "./workspace-registry.js";
 
 export interface AgentHistorySearchCandidate {
-  agent: AgentSnapshotPayload;
-  project: ProjectPlacementPayload;
+  agent: Pick<AgentSnapshotPayload, "title">;
+  project: ProjectPlacementPayload | null;
+  /** Names a workspace without a project, which has no placement to read them from. */
+  workspace?: Pick<PersistedWorkspaceRecord, "title" | "displayName" | "branch"> | null;
 }
 
 export interface AgentHistorySearchScope {
@@ -14,21 +17,22 @@ export interface AgentHistorySearchScope {
   oneWorkspace: boolean;
 }
 
-/** Search the names people recall (or a strict hex agent-ID prefix/substring), never transcripts. */
-export function matchesAgentHistoryQuery(
+/** Search the names people recall (or a strict hex agent-ID prefix/substring), never an incomplete subset of transcripts. */
+export function prepareAgentHistoryQuery(
   query: string,
-  { agent, project }: AgentHistorySearchCandidate,
   scope: AgentHistorySearchScope = { oneWorkspace: false },
-): boolean {
-  if (matchAgentIdQuery(query, agent.id) !== null) return true;
-  const title = agent.title ?? "";
-  const fields = scope.oneWorkspace
-    ? [title]
-    : [
-        project.workspaceName ?? "",
-        title,
-        project.checkout.currentBranch ?? "",
-        project.projectName,
-      ];
-  return scoreTextFields(query, fields, { typoTolerant: true }) !== null;
+): (candidate: AgentHistorySearchCandidate) => boolean {
+  const matches = prepareTextFieldsMatcher(query, { typoTolerant: true });
+  return ({ agent, project, workspace }) => {
+    const title = agent.title ?? "";
+    const fields = scope.oneWorkspace
+      ? [title]
+      : [
+          project?.workspaceName ?? workspace?.title ?? workspace?.displayName ?? "",
+          title,
+          project?.checkout.currentBranch ?? workspace?.branch ?? "",
+          project?.projectName ?? "",
+        ];
+    return matches(fields);
+  };
 }

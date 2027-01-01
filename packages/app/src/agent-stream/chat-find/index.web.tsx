@@ -78,7 +78,10 @@ export function ChatFind({
   const { isInteractive } = usePaneFocus();
   const pane = useEnclosingPaneContext();
   const paneWorkspaceKey = pane
-    ? buildWorkspaceTabPersistenceKey({ serverId: pane.serverId, workspaceId: pane.workspaceId })
+    ? buildWorkspaceTabPersistenceKey({
+        serverId: pane.workspace.serverId,
+        workspaceId: pane.workspace.workspaceId,
+      })
     : null;
   const paneTabId = pane?.tabId ?? null;
   const active = useRetainedPanelActive();

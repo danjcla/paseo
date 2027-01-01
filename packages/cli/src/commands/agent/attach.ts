@@ -6,14 +6,18 @@ export function addAttachOptions(cmd: Command): Command {
     .argument("<id>", "Agent ID (or prefix)");
 }
 import type { CommandOptions } from "../../output/index.js";
-import { createFollowJsonWriter } from "./logs.js";
+import { createJsonLineWriter, usesJsonOutput } from "../../output/json-lines.js";
 import { connectToDaemon } from "../../utils/client.js";
 import {
   awaitSubscriptionReadyOrStop,
   createStopWatcher,
   rethrowCommandOrDisconnectError,
 } from "../../utils/wait-for-stop.js";
-import { fetchLiveTimelineHistory, LIVE_HISTORY_FETCH_TIMEOUT_MS } from "../../utils/timeline.js";
+import {
+  fetchLiveTimelineHistory,
+  fetchProjectedTimelineItems,
+  LIVE_HISTORY_FETCH_TIMEOUT_MS,
+} from "../../utils/timeline.js";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import type { AgentStreamEventPayload } from "@getpaseo/protocol/messages";
@@ -115,7 +119,7 @@ export async function runAttachSession({
   const stopWatcher = createStopWatcher({ signal, client });
   const { stopped } = stopWatcher;
   const notice = json ? console.error : console.log;
-  const printItem = json ? createFollowJsonWriter().push : printTimelineItem;
+  const printItem = json ? createJsonLineWriter().push : printTimelineItem;
   let unsubscribe: (() => void) | undefined;
 
   try {
@@ -130,11 +134,8 @@ export async function runAttachSession({
 
     // Print existing output from timeline fetch.
     const timelineItems = await fetchLiveTimelineHistory(
-      {
-        client,
-        agentId,
-        timeoutMs: LIVE_HISTORY_FETCH_TIMEOUT_MS,
-      },
+      () =>
+        fetchProjectedTimelineItems({ client, agentId, timeoutMs: LIVE_HISTORY_FETCH_TIMEOUT_MS }),
       stopped,
     );
     if (timelineItems === null) return;
@@ -200,7 +201,7 @@ export async function runAttachCommand(
     await runAttachSession({
       client,
       agentId: fetchResult.agent.id,
-      json: options.json === true || options.format?.trim().toLowerCase() === "json",
+      json: usesJsonOutput(options),
     });
   } catch (err) {
     await client.close().catch(() => {});

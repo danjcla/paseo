@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
+import { readFileStamp } from "../../utils/file-stamp.js";
+import { stripAgentIdentityEnv } from "../paseo-env.js";
+import { FORMER_ACP_PROVIDER_IDS } from "./former-acp-providers.js";
 import { PluginSessionHistory } from "./plugin-session-history.js";
-import { resolve as resolvePath } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 import type { Logger } from "pino";
 import type { JsonValue, ProviderOptions } from "@getpaseo/protocol/agent-types";
 import type { ProviderInstallationInspection } from "@getpaseo/protocol/messages";
@@ -94,11 +97,18 @@ import {
   type DiagnosticEntry,
 } from "./providers/diagnostic-utils.js";
 import { LaunchWrapUnsupportedError } from "./provider-options.js";
+import { composeAgentSystemPrompt } from "./system-prompt.js";
 import { preapprovedMcpTools } from "./tool-policy.js";
 import type { RegisteredProviderDefinition } from "./provider-registry.js";
 import { runProviderTurn } from "./providers/provider-runner.js";
 import { StaleProviderSessionError } from "./stale-provider-session-error.js";
 import { resolveDaemonVersion } from "../daemon-version.js";
+import {
+  createInProcessInstancePort,
+  createWorkerInstancePort,
+  type WorkerInstanceCall,
+  type WorkerInstanceMetadata,
+} from "./provider-instances/index.js";
 
 let cachedPluginClientInfo: ProviderClientInfo | null = null;
 
@@ -228,10 +238,28 @@ interface SharedNativeOperations {
   queuedWaiters: Map<string, Set<Promise<void>>>;
 }
 
+class ProviderExecutableNotFoundError extends Error {
+  constructor(public readonly command: string) {
+    super(`${command} not found on PATH`);
+    this.name = "ProviderExecutableNotFoundError";
+  }
+}
+
+function userLocalBinDirs(env: Readonly<Record<string, string>>): string[] {
+  const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) || homedir();
+  const dirs: string[] = [];
+  if (process.platform !== "win32" && env.XDG_BIN_HOME) {
+    dirs.push(env.XDG_BIN_HOME);
+  }
+  if (home) dirs.push(join(home, ".local", "bin"));
+  return dirs;
+}
+
 class ProviderRuntime {
   private connection: ProviderConnection | null = null;
   connectedLaunch: ProviderLaunch | undefined;
   private connecting: Promise<ProviderConnection> | null = null;
+  private listingConnect: Promise<ProviderConnection | null> | null = null;
   private closed = false;
   private generation = 0;
   private closePromise: Promise<void> | null = null;
@@ -250,6 +278,7 @@ class ProviderRuntime {
   private readonly requests = new Map<string, PendingRequest>();
   private readonly sessionRequests = new Map<string, string>();
   private readonly pendingOpenDescendants = new Map<string, PendingOpenDescendantState>();
+  private activeNativeWrites = 0;
   private readonly pendingOpenDescendantsByRoot = new Map<
     ProviderRuntimeSession,
     PendingOpenDescendantState
@@ -259,7 +288,12 @@ class ProviderRuntime {
     private readonly registration: ProviderRegistration,
     private readonly runtimeSettings: ProviderRuntimeSettings | undefined,
     private readonly nativeOperations: SharedNativeOperations,
+    private readonly onNativeWriteSettled?: () => void,
   ) {}
+
+  get hasActiveNativeWrites(): boolean {
+    return this.activeNativeWrites > 0;
+  }
 
   /** The launch after overrides, and where its executable resolves. */
   private async resolveConfiguredLaunch(options?: { probe?: boolean }) {
@@ -272,10 +306,17 @@ class ProviderRuntime {
     if (launch.source !== "override") launch.args.unshift(...command.slice(1));
     const env = createProviderEnv({ runtimeSettings: this.runtimeSettings });
     launch.env = env;
+    const fallbackDirs =
+      launch.source !== "override" && this.runtimeSettings?.env?.PATH === undefined
+        ? userLocalBinDirs(env)
+        : undefined;
     return {
       launch,
       env,
-      availability: await checkProviderLaunchAvailable(launch, undefined, options),
+      availability: await checkProviderLaunchAvailable(launch, undefined, {
+        ...options,
+        fallbackDirs,
+      }),
     };
   }
 
@@ -301,12 +342,12 @@ class ProviderRuntime {
       this.registration.status ? { probe: false } : undefined,
     );
     if (!launch) return undefined;
-    if (!launch.resolved) throw new Error(`${launch.command} not found on PATH`);
+    if (!launch.resolved) throw new ProviderExecutableNotFoundError(launch.command);
     return toProviderLaunch(launch);
   }
 
   async resolveUsageLaunch(): Promise<ProviderLaunch | undefined> {
-    const launch = await this.resolveEffectiveLaunch();
+    const launch = await this.resolveEffectiveLaunch({ probe: false });
     if (!launch?.resolved) return undefined;
     return toProviderLaunch(launch);
   }
@@ -390,12 +431,7 @@ class ProviderRuntime {
   async binaryFingerprint(): Promise<string | undefined> {
     const launch = await this.resolveEffectiveLaunch({ probe: false });
     if (!launch?.resolved) return undefined;
-    try {
-      const info = await stat(launch.command);
-      return `${info.mtimeMs}:${info.size}`;
-    } catch {
-      return undefined;
-    }
+    return await readFileStamp(launch.command);
   }
 
   async status(): Promise<ProviderStatus> {
@@ -427,6 +463,10 @@ class ProviderRuntime {
     // failing the key or reusing a catalogue cached while it was installed.
     if (launch && !launch.resolved) return JSON.stringify(["unresolved", launch.command]);
     return callback({ ...options, launch: launch && toProviderLaunch(launch) });
+  }
+
+  get canProbeSessionListing(): boolean {
+    return !this.closed && this.connection === null;
   }
 
   get negotiatedCapabilities(): readonly string[] {
@@ -462,8 +502,8 @@ class ProviderRuntime {
       limit?: number;
     } = {},
   ): Promise<Extract<ProviderEvent, { type: "sessions" }>["sessions"]> {
-    const connection = await this.getConnection();
-    if (!connection.capabilities.includes("session.list")) return [];
+    const connection = await this.ensureConnectionForListing();
+    if (!connection || !connection.capabilities.includes("session.list")) return [];
     const event = await this.complete({ type: "sessions", requestId: randomUUID(), ...input });
     if (event.type !== "sessions")
       throw new Error("Provider returned an invalid sessions response");
@@ -605,6 +645,7 @@ class ProviderRuntime {
   ): Promise<void> {
     const existing = pending.get(key);
     if (existing) return existing;
+    this.activeNativeWrites += 1;
     const operation = (async () => {
       try {
         // Cancelling a caller's wait does not stop the native write.
@@ -618,6 +659,8 @@ class ProviderRuntime {
     pending.set(key, operation);
     const clear = () => {
       if (pending.get(key) === operation) pending.delete(key);
+      this.activeNativeWrites -= 1;
+      this.onNativeWriteSettled?.();
     };
     void operation.then(clear, clear);
     return operation;
@@ -627,6 +670,8 @@ class ProviderRuntime {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
     this.generation += 1;
+    // A plugin's status hook can outlive shutdown.
+    this.listingConnect = null;
     this.closePromise = this.closeConnections();
     return this.closePromise;
   }
@@ -636,6 +681,8 @@ class ProviderRuntime {
     await Promise.resolve();
     const connecting = this.connecting;
     const connections = [...this.connectionRetirements.keys()];
+    this.pendingOpenDescendants.clear();
+    this.pendingOpenDescendantsByRoot.clear();
     this.sessionListeners.clear();
     const results = await Promise.allSettled([
       ...connections.map((connection) => this.closeConnection(connection)),
@@ -735,12 +782,44 @@ class ProviderRuntime {
     }
   }
 
-  private getConnection(): Promise<ProviderConnection> {
+  private ensureConnectionForListing(): Promise<ProviderConnection | null> {
+    if (this.closed) return Promise.reject(new Error("Provider runtime is closed"));
+    if (this.listingConnect) return this.listingConnect;
+    if (this.connection) return Promise.resolve(this.connection);
+
+    const attempt = this.connecting ?? this.connectForListing();
+    const pending = attempt
+      .catch((error: unknown) => {
+        if (error instanceof ProviderExecutableNotFoundError) return null;
+        throw error;
+      })
+      .finally(() => {
+        if (this.listingConnect === pending) this.listingConnect = null;
+      });
+    this.listingConnect = pending;
+    return pending;
+  }
+
+  private async connectForListing(): Promise<ProviderConnection | null> {
+    const launchPromise = this.resolveLaunch();
+    const launch = await launchPromise;
+    if (this.closed) throw new Error("Provider runtime is closed");
+    if (this.registration.status) {
+      const status = ProviderStatusSchema.parse(await this.registration.status({ launch }));
+      if (this.closed) throw new Error("Provider runtime is closed");
+      if (!status.available) return null;
+    }
+    return this.getConnection(launchPromise);
+  }
+
+  private getConnection(
+    launchPromise?: Promise<ProviderLaunch | undefined>,
+  ): Promise<ProviderConnection> {
     if (this.closed) return Promise.reject(new Error("Provider runtime is closed"));
     if (this.connection) return Promise.resolve(this.connection);
     if (this.connecting) return this.connecting;
     const generation = this.generation;
-    const connecting = this.establishConnection(generation);
+    const connecting = this.establishConnection(generation, launchPromise ?? this.resolveLaunch());
     this.connecting = connecting;
     connecting.then(
       () => {
@@ -755,8 +834,12 @@ class ProviderRuntime {
     return connecting;
   }
 
-  private async establishConnection(generation: number): Promise<ProviderConnection> {
-    const launch = await this.resolveLaunch();
+  private async establishConnection(
+    generation: number,
+    launchPromise: Promise<ProviderLaunch | undefined>,
+  ): Promise<ProviderConnection> {
+    const launch = await launchPromise;
+    if (this.closed) throw new Error("Provider runtime is closed");
     const rawConnection = await this.registration.connect({
       launch,
       clientInfo: resolvePluginClientInfo(),
@@ -1366,8 +1449,21 @@ function normalizeConnection(connection: ProviderConnection): ProviderConnection
   return lifecycle ? attachProviderConnectionLifecycle(normalized, lifecycle) : normalized;
 }
 
+/**
+ * A plugin's registration as the daemon holds it. Instance hooks that run in the plugin's worker
+ * process arrive as the metadata the worker declared and a way to call it, not as functions.
+ */
+export type HostedProviderRegistration =
+  | (ProviderRegistration & { workerInstance?: undefined })
+  | (Omit<ProviderRegistration, "command" | "instance"> & {
+      command: NonNullable<ProviderRegistration["command"]>;
+      /** The hooks run in the worker, so the registration holds no hook functions of its own. */
+      instance?: undefined;
+      workerInstance: { metadata: WorkerInstanceMetadata; call: WorkerInstanceCall };
+    });
+
 interface AdaptedPluginProvider {
-  registration: ProviderRegistration;
+  registration: HostedProviderRegistration;
   client: PluginAgentClient;
   definition: RegisteredProviderDefinition;
   clients: Set<PluginAgentClient>;
@@ -1381,8 +1477,8 @@ export class PluginAgentClientRegistry {
 
   constructor(private readonly logger: Logger) {}
 
-  replace(registrations: readonly ProviderRegistration[]): void {
-    const incoming = new Map<string, ProviderRegistration>();
+  replace(registrations: readonly HostedProviderRegistration[]): void {
+    const incoming = new Map<string, HostedProviderRegistration>();
     for (const registration of registrations) {
       if (incoming.has(registration.id)) {
         throw new Error(`Duplicate plugin provider ID: ${registration.id}`);
@@ -1418,15 +1514,21 @@ export class PluginAgentClientRegistry {
         queuedWaiters: new Map(),
       };
       this.nativeOperations.set(id, shared);
-      const client = new PluginAgentClient(registration, undefined, shared);
-      const clients = new Set([client]);
-      const definition = createPluginProviderDefinition(
-        registration,
-        (_logger, runtimeSettings) => {
-          const configuredClient = new PluginAgentClient(registration, runtimeSettings, shared);
-          clients.add(configuredClient);
-          return configuredClient;
-        },
+      const clients = new Set<PluginAgentClient>();
+      const release = (replaced: PluginAgentClient) => {
+        clients.delete(replaced);
+        replaced.shutdown().catch((error: unknown) => {
+          this.logger.warn({ err: error, provider: id }, "Failed to stop a replaced client");
+        });
+      };
+      const createClient = (runtimeSettings?: ProviderRuntimeSettings) => {
+        const created = new PluginAgentClient(registration, release, runtimeSettings, shared);
+        clients.add(created);
+        return created;
+      };
+      const client = createClient();
+      const definition = createPluginProviderDefinition(registration, (_logger, runtimeSettings) =>
+        createClient(runtimeSettings),
       );
       this.providers.set(id, { registration, client, definition, clients });
     }
@@ -1458,7 +1560,7 @@ export class PluginAgentClientRegistry {
 }
 
 function createPluginProviderDefinition(
-  registration: ProviderRegistration,
+  registration: HostedProviderRegistration,
   createClient: RegisteredProviderDefinition["createClient"],
 ): RegisteredProviderDefinition {
   return {
@@ -1469,9 +1571,11 @@ function createPluginProviderDefinition(
     docsUrl: registration.docsUrl,
     requiresConfiguration: registration.requiresConfiguration,
     catalogRefresh: registration.catalogRefresh,
+    authentication: registration.authentication,
     defaultModeId: null,
     modes: [],
     supportsLaunchWrap: registration.launchWrap === true,
+    ...instancePortFactory(registration),
     createClient,
   };
 }
@@ -1481,12 +1585,34 @@ interface PendingChild {
   opened: Extract<ProviderEvent, { type: "session.opened" }>;
 }
 
+function instancePortFactory(
+  registration: HostedProviderRegistration,
+): Pick<RegisteredProviderDefinition, "createInstancePort"> {
+  const { workerInstance, instance } = registration;
+  if (workerInstance) {
+    return {
+      createInstancePort: (input) => createWorkerInstancePort({ ...input, ...workerInstance }),
+    };
+  }
+  if (instance) {
+    return {
+      createInstancePort: (input) => createInProcessInstancePort({ ...input, hooks: instance }),
+    };
+  }
+  return {};
+}
+
 class PluginAgentClient implements AgentClient {
   readonly provider: string;
   private readonly label: string;
   private readonly runtime: ProviderRuntime;
   private readonly rootsBySession = new Map<string, PluginAgentSession>();
+  // A session stays live across a rewind, while it has no root between its old and new binding.
+  private readonly liveSessions = new Set<PluginAgentSession>();
   private readonly pendingChildren: PendingChild[] = [];
+  private openingSessions = 0;
+  private activeNativeOperations = 0;
+  private retirement: "in service" | "awaiting idle" | "released" = "in service";
 
   readonly catalogRefresh?: ProviderCatalogRefreshMode;
   readonly getCatalogCacheKey?: AgentClient["getCatalogCacheKey"];
@@ -1495,14 +1621,18 @@ class PluginAgentClient implements AgentClient {
 
   constructor(
     registration: ProviderRegistration,
-    runtimeSettings: ProviderRuntimeSettings | undefined,
-    nativeOperations: SharedNativeOperations,
+    /** Stops this client and forgets it, once it is retired and idle. */
+    private readonly release: (client: PluginAgentClient) => void,
+    runtimeSettings?: ProviderRuntimeSettings,
+    nativeOperations?: SharedNativeOperations,
   ) {
     this.provider = registration.id;
     this.label = registration.label;
     this.catalogRefresh = registration.catalogRefresh;
     this.supportsLaunchWrap = registration.launchWrap === true;
-    this.runtime = new ProviderRuntime(registration, runtimeSettings, nativeOperations);
+    this.runtime = new ProviderRuntime(registration, runtimeSettings, nativeOperations!, () =>
+      this.releaseWhenIdle(),
+    );
     if (registration.getCatalogCacheKey)
       this.getCatalogCacheKey = (options) => this.runtime.catalogCacheKey(options);
     const installation = registration.installation;
@@ -1526,7 +1656,9 @@ class PluginAgentClient implements AgentClient {
   }
 
   get capabilities(): AgentCapabilityFlags {
-    return agentCapabilities(this.runtime.negotiatedCapabilities);
+    const capabilities = agentCapabilities(this.runtime.negotiatedCapabilities);
+    if (this.runtime.canProbeSessionListing) capabilities.supportsSessionListing = true;
+    return capabilities;
   }
 
   async requireLaunchWrap(): Promise<void> {
@@ -1664,14 +1796,47 @@ class PluginAgentClient implements AgentClient {
     handle: AgentPersistenceHandle,
     options?: { signal?: AbortSignal },
   ): Promise<boolean> {
-    return this.runtime.archive(decodePersistence(handle), options?.signal);
+    this.activeNativeOperations += 1;
+    try {
+      return await this.runtime.archive(decodePersistence(handle), options?.signal);
+    } finally {
+      this.activeNativeOperations -= 1;
+      this.releaseWhenIdle();
+    }
   }
 
   async unarchiveNativeSession(
     handle: AgentPersistenceHandle,
     options?: { signal?: AbortSignal },
   ): Promise<boolean> {
-    return this.runtime.unarchive(decodePersistence(handle), options?.signal);
+    this.activeNativeOperations += 1;
+    try {
+      return await this.runtime.unarchive(decodePersistence(handle), options?.signal);
+    } finally {
+      this.activeNativeOperations -= 1;
+      this.releaseWhenIdle();
+    }
+  }
+
+  /** Sessions started on this client keep running; it is released with the last of them. */
+  retire(): void {
+    if (this.retirement !== "in service") return;
+    this.retirement = "awaiting idle";
+    this.releaseWhenIdle();
+  }
+
+  private releaseWhenIdle(): void {
+    if (
+      this.retirement !== "awaiting idle" ||
+      this.openingSessions > 0 ||
+      this.activeNativeOperations > 0 ||
+      this.runtime.hasActiveNativeWrites
+    ) {
+      return;
+    }
+    if (this.liveSessions.size > 0 || this.pendingChildren.length > 0) return;
+    this.retirement = "released";
+    this.release(this);
   }
 
   async shutdown(): Promise<void> {
@@ -1686,12 +1851,22 @@ class PluginAgentClient implements AgentClient {
     persist: boolean;
   }): Promise<PluginAgentSession> {
     const sessionId = randomUUID();
-    const bridge = await this.runtime.openSession({
-      sessionId,
-      config: mapSessionConfig(input.config, input.launchContext, input.persist),
-      persistence: input.persistence,
-      history: input.history,
-    });
+    this.openingSessions += 1;
+    let bridge: ProviderRuntimeSession;
+    try {
+      bridge = await this.runtime.openSession({
+        sessionId,
+        config: mapSessionConfig(input.config, input.launchContext, input.persist),
+        persistence: input.persistence,
+        history: input.history,
+      });
+    } catch (error) {
+      // No session will close to signal idleness, so a replaced client must be released here.
+      this.openingSessions -= 1;
+      this.releaseWhenIdle();
+      throw error;
+    }
+    this.openingSessions -= 1;
     const forget = () => {
       for (const [id, owner] of this.rootsBySession) {
         if (owner === session) this.rootsBySession.delete(id);
@@ -1705,7 +1880,11 @@ class PluginAgentClient implements AgentClient {
     const session = new PluginAgentSession(
       this.provider,
       bridge,
-      forget,
+      () => {
+        forget();
+        this.liveSessions.delete(session);
+        this.releaseWhenIdle();
+      },
       async (persistence, state, options) => {
         forget();
         return await this.runtime.openSession({
@@ -1727,10 +1906,11 @@ class PluginAgentClient implements AgentClient {
       this.runtime.connectedLaunch
         ? {
             ...this.runtime.connectedLaunch,
-            env: { ...this.runtime.connectedLaunch.env, ...config.env },
+            env: stripAgentIdentityEnv({ ...this.runtime.connectedLaunch.env, ...config.env }),
           }
         : undefined,
     );
+    this.liveSessions.add(session);
     bind(bridge);
     return session;
   }
@@ -1893,6 +2073,17 @@ class PluginAgentSession implements AgentSession {
     });
   }
 
+  /**
+   * A provider that negotiated prompt.output_schema enforces the schema itself. Any other provider
+   * still gets the turn: callers put the schema in the prompt text and validate the reply, as they
+   * do for every provider that has no native structured output.
+   */
+  private nativeOutputSchema(outputSchema: AgentRunOptions["outputSchema"]) {
+    if (outputSchema === undefined) return {};
+    if (!this.bridge.negotiatedCapabilities.includes("prompt.output_schema")) return {};
+    return { outputSchema: toJsonValue(outputSchema, "output schema") };
+  }
+
   async startTurn(
     prompt: AgentPromptInput,
     options: AgentRunOptions = {},
@@ -1903,9 +2094,7 @@ class PluginAgentSession implements AgentSession {
       clientMessageId,
       delivery: "auto",
       input: mapPromptInput(prompt, this.bridge.commands),
-      ...(options.outputSchema === undefined
-        ? {}
-        : { outputSchema: toJsonValue(options.outputSchema, "output schema") }),
+      ...this.nativeOutputSchema(options.outputSchema),
     });
     if (result.type === "failed") throw providerError(result.error);
     if (result.type === "turn" || result.type === "steer") return { turnId: result.turnId };
@@ -1939,9 +2128,7 @@ class PluginAgentSession implements AgentSession {
       input: options.deferredOnly
         ? mapPromptInput(prompt, this.bridge.commands)
         : { type: "message", content: mapPromptContent(prompt) },
-      ...(options.outputSchema === undefined
-        ? {}
-        : { outputSchema: toJsonValue(options.outputSchema, "output schema") }),
+      ...this.nativeOutputSchema(options.outputSchema),
       clearPendingPermissions: options.clearPendingPermissions,
     });
     return result.type === "steer" && result.turnId === options.expectedTurnId
@@ -2660,11 +2847,7 @@ function mapSessionConfig(
   return {
     cwd: config.cwd,
     env: sanitizeProviderEnvOverlay(launchContext?.env),
-    systemPrompt: combineSystemPrompts(
-      config.systemPrompt,
-      config.daemonAppendSystemPrompt,
-      ...(config.pluginAppendSystemPrompt ?? []),
-    ),
+    systemPrompt: composeAgentSystemPrompt(config),
     mcpServers: { ...config.mcpServers },
     toolPolicy: providerToolPolicy(config),
     model: config.model,
@@ -2677,17 +2860,6 @@ function mapSessionConfig(
     persist,
     ...(launchContext?.wrap ? { wrap: launchContext.wrap } : {}),
   };
-}
-
-function combineSystemPrompts(
-  systemPrompt: string | undefined,
-  daemonPrompt: string | undefined,
-  ...pluginPrompts: string[]
-): string | undefined {
-  const parts = [systemPrompt, daemonPrompt, ...pluginPrompts].filter(
-    (value): value is string => typeof value === "string" && value.trim().length > 0,
-  );
-  return parts.length > 0 ? parts.join("\n\n") : undefined;
 }
 
 function mapPromptInput(
@@ -2786,20 +2958,12 @@ function encodePersistence(persistence: ProviderPersistence): string {
   return `plugin:${JSON.stringify(persistence)}`;
 }
 
-// Providers whose agents were saved by the generic ACP provider before they became plugins.
-const FORMER_ACP_PROVIDERS = new Set<string>([
-  // COMPAT(gooseProvider): added in v0.17.0, remove after 2027-05-20 once legacy handles have migrated.
-  "goose",
-  // COMPAT(hermesProvider): added in v0.17.4, remove after 2027-05-23 once legacy handles have migrated.
-  "hermes",
-]);
-
 function decodePersistence(handle: AgentPersistenceHandle): ProviderPersistence {
   const fromMetadata = handle.metadata?.pluginProviderPersistence;
   if (fromMetadata !== undefined) {
     return ProviderPersistenceSchema.parse(fromMetadata);
   }
-  if (FORMER_ACP_PROVIDERS.has(handle.provider) && !handle.sessionId.startsWith("plugin:")) {
+  if (FORMER_ACP_PROVIDER_IDS.has(handle.provider) && !handle.sessionId.startsWith("plugin:")) {
     return { version: 1, data: { sessionId: handle.sessionId } };
   }
   return decodePersistenceId(handle.sessionId);
