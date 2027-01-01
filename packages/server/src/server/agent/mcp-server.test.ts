@@ -7365,6 +7365,15 @@ describe("archive_agent and update_agent connected-host routing", () => {
     expect(remote.archiveAgent).toHaveBeenCalledWith("remote-agent-1");
     expect(response.structuredContent).toEqual({ success: true, serverId: "srv_remote" });
     expect(spies.agentManager.archiveAgent).not.toHaveBeenCalled();
+
+    remote.archiveAgent.mockClear();
+    const forced = await registeredTool(server, "archive_agent").handler({
+      serverId: "srv_remote",
+      agentId: "remote-agent-1",
+      force: true,
+    });
+    expect(remote.archiveAgent).toHaveBeenCalledWith("remote-agent-1", { force: true });
+    expect(forced.structuredContent).toEqual({ success: true, serverId: "srv_remote" });
   });
 
   it("updates on the destination host and leaves the local daemon alone", async () => {
@@ -10789,6 +10798,303 @@ describe("agent tool shortId prefix resolution (#8556)", () => {
         PaseoToolInputError,
       );
     } finally {
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+});
+
+describe("same-host handoff forwarding and archive queue guard MCP tools", () => {
+  const logger = createTestLogger();
+  const existingCwd = process.cwd();
+
+  it("forwards send_agent_prompt to the bound successor and returns forwarding metadata", async () => {
+    const { createTempDir } = await import("../../test-utils/temp-dir.js");
+    const workdir = await createTempDir("mcp-handoff-forward-");
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const succClient = new HeldTurnAgentClient("codex", true);
+    const manager = new AgentManager({
+      clients: { codex: succClient },
+      registry: storage,
+      logger,
+    });
+    const streamSpy = vi.spyOn(manager, "streamAgent");
+    const callerId = "11111111-1111-4111-8111-000000000010";
+    const predId = "22222222-2222-4222-8222-000000000020";
+    const succId = "33333333-3333-4333-8333-000000000030";
+    let mcp: Client | undefined;
+    try {
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, callerId, {
+        workspaceId: "wks_handoff",
+      });
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, predId, {
+        workspaceId: "wks_handoff",
+      });
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, succId, {
+        workspaceId: "wks_handoff",
+      });
+      const server = await createAgentMcpServer({
+        agentManager: manager,
+        agentStorage: storage,
+        callerAgentId: callerId,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        logger,
+      });
+      mcp = await connectInMemoryMcpClient(server);
+      const delivery = serverDeliveries.get(server)!;
+      const bindResult = await delivery.bindHandoff({
+        predecessorAgentId: predId,
+        successorAgentId: succId,
+        handoffId: "hoff-mcp-1",
+        epoch: 1,
+      });
+      expect(bindResult.ok).toBe(true);
+
+      const sent = await mcp.callTool({
+        name: "send_agent_prompt",
+        arguments: { agentId: predId, prompt: "FORWARDED_VIA_MCP" },
+      });
+      expect(sent.isError).not.toBe(true);
+      expect(sent.structuredContent).toMatchObject({
+        success: true,
+        resolvedAgentId: succId,
+        forwardedFromAgentId: predId,
+        hopCount: 1,
+      });
+      await delivery.waitForDispatch(succId, new AbortController().signal);
+      expect(streamSpy.mock.calls.map((call) => call[0])).toEqual([succId]);
+      const allPrompts = succClient.sessions.flatMap((session) => session.prompts);
+      expect(allPrompts.some((prompt) => prompt.includes("FORWARDED_VIA_MCP"))).toBe(true);
+    } finally {
+      await mcp?.close();
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+
+  it("refuses archive_agent with AGENT_QUEUE_NONEMPTY until force is true", async () => {
+    const { createTempDir } = await import("../../test-utils/temp-dir.js");
+    const workdir = await createTempDir("mcp-archive-guard-");
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const client = new HeldTurnAgentClient("codex", true);
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger,
+    });
+    const targetId = "44444444-4444-4444-8444-000000000040";
+    const timers = new Set<() => void>();
+    let server: Awaited<ReturnType<typeof createAgentMcpServer>> | undefined;
+    let delivery: AgentMessageDelivery | undefined;
+    try {
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, targetId, {
+        workspaceId: "wks_guard",
+      });
+      server = await createAgentMcpServer(
+        {
+          agentManager: manager,
+          agentStorage: storage,
+          providerSnapshotManager: createOpenCodeManager().manager,
+          logger,
+        },
+        undefined,
+        (_delay, callback) => {
+          timers.add(callback);
+          return () => {
+            timers.delete(callback);
+          };
+        },
+      );
+      delivery = serverDeliveries.get(server)!;
+      manager.setArchivedQueueBoundary({
+        pendingIds: (agentId) => delivery!.pendingMessageIds(agentId),
+        pendingSources: (agentId) => delivery!.pendingMessageSources(agentId),
+        checkArchiveAllowed: async (agentId) => {
+          const guard = await delivery!.getArchiveQueueGuard(agentId);
+          return !guard.boundSuccessorId && guard.undeliveredCount > 0
+            ? { allowed: false, undeliveredCount: guard.undeliveredCount }
+            : { allowed: true };
+        },
+        migrateBoundPending: async (agentId) => {
+          await delivery!.migrateQueuedForBoundPredecessor(agentId);
+        },
+        clearArchived: async (agentId, options) => {
+          try {
+            await delivery!.clearRecipient(agentId, "archived", options);
+            return { cleared: true, unclearedIds: [] };
+          } catch {
+            return { cleared: false, unclearedIds: delivery!.unclearedMessageIds(agentId) };
+          }
+        },
+      });
+
+      const sendTool = registeredTool(server, "send_agent_prompt");
+      await invokeToolWithParsedInput(sendTool, {
+        agentId: targetId,
+        prompt: "HOLD_BUSY",
+      });
+      await vi.waitFor(() => expect(manager.getAgent(targetId)?.lifecycle).toBe("running"));
+
+      await invokeToolWithParsedInput(
+        sendTool,
+        {
+          agentId: targetId,
+          prompt: "KEEP_QUEUED",
+          activeTurnBehavior: "queue",
+        },
+        false,
+      );
+      expect(delivery.pendingMessageIds(targetId)).toHaveLength(1);
+
+      const refused = await registeredTool(server, "archive_agent").handler({
+        agentId: targetId,
+      });
+      expect(refused.isError).toBe(true);
+      expect(refused.structuredContent).toMatchObject({
+        code: "AGENT_QUEUE_NONEMPTY",
+        undeliveredCount: 1,
+      });
+      expect((await storage.get(targetId))?.archivedAt).toBeFalsy();
+
+      const forced = await registeredTool(server, "archive_agent").handler({
+        agentId: targetId,
+        force: true,
+      });
+      expect(forced.isError).not.toBe(true);
+      expect(forced.structuredContent).toEqual({ success: true });
+      expect((await storage.get(targetId))?.archivedAt).toBeTruthy();
+    } finally {
+      await delivery?.close();
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+
+  it("propagates forwarding metadata on direct MCP send_agent_prompt when handoff binds after ingress resolution", async () => {
+    const { createTempDir } = await import("../../test-utils/temp-dir.js");
+    const workdir = await createTempDir("mcp-handoff-direct-race-");
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const client = new HeldTurnAgentClient("codex", true);
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger,
+    });
+    const streamSpy = vi.spyOn(manager, "streamAgent");
+    const predId = "55555555-5555-4555-8555-000000000050";
+    const succId = "66666666-6666-4666-8666-000000000060";
+    let mcp: Client | undefined;
+    try {
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, predId, {
+        workspaceId: "wks_direct_race",
+      });
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, succId, {
+        workspaceId: "wks_direct_race",
+      });
+      const server = await createAgentMcpServer({
+        agentManager: manager,
+        agentStorage: storage,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        logger,
+      });
+      mcp = await connectInMemoryMcpClient(server);
+      const delivery = serverDeliveries.get(server)!;
+      const origResolve = delivery.resolveHandoffTarget.bind(delivery);
+      let armed = true;
+      vi.spyOn(delivery, "resolveHandoffTarget").mockImplementation(async (id) => {
+        const res = await origResolve(id);
+        if (armed && id === predId) {
+          armed = false;
+          const bound = await delivery.bindHandoff({
+            predecessorAgentId: predId,
+            successorAgentId: succId,
+            handoffId: "hoff-mcp-direct-race",
+            epoch: 1,
+          });
+          expect(bound.ok).toBe(true);
+        }
+        return res;
+      });
+
+      const sent = await mcp.callTool({
+        name: "send_agent_prompt",
+        arguments: { agentId: predId, prompt: "DIRECT_RACE_VIA_MCP" },
+      });
+      expect(sent.isError).not.toBe(true);
+      expect(sent.structuredContent).toMatchObject({
+        success: true,
+        resolvedAgentId: succId,
+        forwardedFromAgentId: predId,
+        hopCount: 1,
+      });
+      expect(streamSpy.mock.calls.map((call) => call[0])).toEqual([succId]);
+    } finally {
+      await mcp?.close();
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+
+  it("pins MCP sessionMode ceiling checks against post-ingress handoff redirect without leaking target", async () => {
+    const { createTempDir } = await import("../../test-utils/temp-dir.js");
+    const workdir = await createTempDir("mcp-handoff-mode-pin-");
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const client = new HeldTurnAgentClient("codex", true);
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger,
+    });
+    const streamSpy = vi.spyOn(manager, "streamAgent");
+    const predId = "77777777-7777-4777-8777-000000000070";
+    const succId = "88888888-8888-4888-8888-000000000080";
+    let mcp: Client | undefined;
+    try {
+      await manager.createAgent(
+        { provider: "codex", cwd: existingCwd, modeId: "default" },
+        predId,
+        {
+          workspaceId: "wks_mode_pin",
+        },
+      );
+      await manager.createAgent(
+        { provider: "codex", cwd: existingCwd, modeId: "default" },
+        succId,
+        {
+          workspaceId: "wks_mode_pin",
+        },
+      );
+      const server = await createAgentMcpServer({
+        agentManager: manager,
+        agentStorage: storage,
+        callerAgentId: predId,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        logger,
+      });
+      mcp = await connectInMemoryMcpClient(server);
+      const delivery = serverDeliveries.get(server)!;
+      const origResolve = delivery.resolveHandoffTarget.bind(delivery);
+      let armed = true;
+      vi.spyOn(delivery, "resolveHandoffTarget").mockImplementation(async (id) => {
+        const res = await origResolve(id);
+        if (armed && id === predId) {
+          armed = false;
+          const bound = await delivery.bindHandoff({
+            predecessorAgentId: predId,
+            successorAgentId: succId,
+            handoffId: "hoff-mcp-pin-race",
+            epoch: 1,
+          });
+          expect(bound.ok).toBe(true);
+        }
+        return res;
+      });
+
+      const sent = await mcp.callTool({
+        name: "send_agent_prompt",
+        arguments: { agentId: predId, prompt: "PINNED_MODE_RACE", sessionMode: "default" },
+      });
+      expect(sent.isError).toBe(true);
+      expect(JSON.stringify(sent)).not.toContain(succId);
+      expect(streamSpy).not.toHaveBeenCalled();
+    } finally {
+      await mcp?.close();
       await removeAgentStateDir(manager, storage, workdir);
     }
   });

@@ -12,6 +12,7 @@ import {
 import { timelineSchema } from "../../timeline/index.js";
 import {
   MAX_AGENT_QUEUE_DEPTH,
+  MAX_HANDOFF_HOPS,
   agentMessageQueueSchema,
   createMemoryAgentMessageQueueStore,
   createSqliteAgentMessageQueueStore,
@@ -68,6 +69,7 @@ function makeInput(overrides: Partial<EnqueueStoreInput> = {}): EnqueueStoreInpu
     urgency: overrides.urgency === undefined ? null : overrides.urgency,
     held: overrides.held ?? false,
     ...(overrides.fingerprint !== undefined ? { fingerprint: overrides.fingerprint } : {}),
+    ...(overrides.pinRecipient !== undefined ? { pinRecipient: overrides.pinRecipient } : {}),
   };
 }
 
@@ -749,6 +751,396 @@ describe.each(adapters)("AgentMessageQueueStore contract ($name)", (adapter) => 
       await expect(store.clearRecipient(badId)).rejects.toThrow(/Invalid agent queue recipient/);
     }
   });
+
+  test("bindHandoff atomically migrates queued and held items, leaves dispatching, and enforces idempotency and conflicts", async () => {
+    const { store } = await adapter.create();
+    await store.enqueue(makeInput({ id: "m-disp", recipientId: "pred", text: "in flight" }));
+    await store.markDispatching("pred", ["m-disp"], "2027-01-01T00:00:00.000Z");
+    await store.enqueue(
+      makeInput({ id: "m-q1", recipientId: "pred", text: "queued 1", held: true }),
+    );
+    await store.enqueue(makeInput({ id: "m-q2", recipientId: "pred", text: "queued 2" }));
+    await store.enqueue(makeInput({ id: "m-succ", recipientId: "succ", text: "existing on succ" }));
+
+    const bound = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      handoffId: "hoff-1",
+      epoch: 9,
+      boundAt: "2027-01-01T00:01:00.000Z",
+    });
+    expect(bound).toMatchObject({
+      ok: true,
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      targetAgentId: "succ",
+      handoffId: "hoff-1",
+      epoch: 9,
+      boundAt: "2027-01-01T00:01:00.000Z",
+      idempotent: false,
+    });
+    if (!bound.ok) throw new Error("expected bind ok");
+    expect(bound.migratedRecords.map((r) => r.id)).toEqual(["m-q1", "m-q2"]);
+    expect(bound.migratedRecords.every((r) => r.recipientId === "succ" && !r.held)).toBe(true);
+
+    // Dispatching item stayed on pred; queued items moved onto succ after m-succ.
+    expect((await store.listByRecipient("pred")).map((r) => r.id)).toEqual(["m-disp"]);
+    expect((await store.listByRecipient("succ")).map((r) => r.id)).toEqual([
+      "m-succ",
+      "m-q1",
+      "m-q2",
+    ]);
+
+    // Idempotent retry (with matching epoch and with null epoch).
+    const retry1 = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      handoffId: "hoff-1",
+      epoch: 9,
+      boundAt: "2027-01-01T00:02:00.000Z",
+    });
+    expect(retry1).toMatchObject({ ok: true, idempotent: true, migratedRecords: [] });
+    const retry2 = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      handoffId: "hoff-1",
+      epoch: null,
+      boundAt: "2027-01-01T00:02:00.000Z",
+    });
+    expect(retry2).toMatchObject({ ok: true, idempotent: true, epoch: 9, migratedRecords: [] });
+
+    // Conflicting successor / handoffId / epoch rejected with HANDOFF_CONFLICT + alreadyBoundTo.
+    const conflict = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "other",
+      handoffId: "hoff-2",
+      epoch: 10,
+      boundAt: "2027-01-01T00:03:00.000Z",
+    });
+    expect(conflict).toMatchObject({
+      ok: false,
+      errorCode: "HANDOFF_CONFLICT",
+      alreadyBoundTo: "succ",
+    });
+
+    // Late enqueue to pred redirects atomically onto succ and dedups with fingerprint.
+    const redirected = await store.enqueue(
+      makeInput({ id: "m-late", recipientId: "pred", text: "late", fingerprint: "fp-late" }),
+    );
+    expect(redirected).toMatchObject({
+      status: "inserted",
+      forwardedFromAgentId: "pred",
+      hopCount: 1,
+      record: { recipientId: "succ", id: "m-late" },
+    });
+    const dup = await store.enqueue(
+      makeInput({ id: "m-late", recipientId: "pred", text: "late", fingerprint: "fp-late" }),
+    );
+    expect(dup).toMatchObject({ status: "duplicate", forwardedFromAgentId: "pred", hopCount: 1 });
+    const fpConflict = await store.enqueue(
+      makeInput({ id: "m-late", recipientId: "pred", text: "diff", fingerprint: "fp-diff" }),
+    );
+    expect(fpConflict).toEqual({ status: "conflict" });
+  });
+
+  test("bindHandoff rejects self, 2-cycle, 3-cycle, archived successor, fingerprint conflict, and depth limit", async () => {
+    const { store } = await adapter.create();
+
+    const selfBind = await store.bindHandoff({
+      predecessorAgentId: "a",
+      successorAgentId: "a",
+      handoffId: "h-self",
+      epoch: null,
+      boundAt: "2027-01-01T00:00:00.000Z",
+    });
+    expect(selfBind).toMatchObject({ ok: false, errorCode: "HANDOFF_CYCLE" });
+
+    const archived = await store.bindHandoff({
+      predecessorAgentId: "a",
+      successorAgentId: "arch",
+      handoffId: "h-arch",
+      epoch: null,
+      boundAt: "2027-01-01T00:00:00.000Z",
+      successorArchived: true,
+    });
+    expect(archived).toMatchObject({ ok: false, errorCode: "INVALID_HANDOFF" });
+
+    // Fingerprint conflict pre-check rolls back cleanly before inserting link.
+    await store.enqueue(makeInput({ id: "dup-id", recipientId: "x", fingerprint: "fp-1" }));
+    await store.enqueue(makeInput({ id: "dup-id", recipientId: "y", fingerprint: "fp-2" }));
+    const fpBind = await store.bindHandoff({
+      predecessorAgentId: "x",
+      successorAgentId: "y",
+      handoffId: "h-fp",
+      epoch: null,
+      boundAt: "2027-01-01T00:00:00.000Z",
+    });
+    expect(fpBind).toMatchObject({ ok: false, errorCode: "INVALID_HANDOFF" });
+    expect(await store.getHandoffLink("x")).toBeNull();
+
+    // Multi-hop chain and cycle rejection.
+    expect(
+      await store.bindHandoff({
+        predecessorAgentId: "a",
+        successorAgentId: "b",
+        handoffId: "h-ab",
+        epoch: null,
+        boundAt: "2027-01-01T00:00:00.000Z",
+      }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await store.bindHandoff({
+        predecessorAgentId: "b",
+        successorAgentId: "a",
+        handoffId: "h-ba",
+        epoch: null,
+        boundAt: "2027-01-01T00:00:00.000Z",
+      }),
+    ).toMatchObject({ ok: false, errorCode: "HANDOFF_CYCLE" });
+    expect(
+      await store.bindHandoff({
+        predecessorAgentId: "b",
+        successorAgentId: "c",
+        handoffId: "h-bc",
+        epoch: null,
+        boundAt: "2027-01-01T00:00:00.000Z",
+      }),
+    ).toMatchObject({ ok: true });
+    expect(
+      await store.bindHandoff({
+        predecessorAgentId: "c",
+        successorAgentId: "a",
+        handoffId: "h-ca",
+        epoch: null,
+        boundAt: "2027-01-01T00:00:00.000Z",
+      }),
+    ).toMatchObject({ ok: false, errorCode: "HANDOFF_CYCLE" });
+    expect(await store.resolveHandoffTarget("a")).toEqual({
+      requestedAgentId: "a",
+      resolvedAgentId: "c",
+      forwardedFromAgentId: "a",
+      hopCount: 2,
+      chain: ["a", "b", "c"],
+    });
+
+    // Exceeding MAX_HANDOFF_HOPS rejected cleanly.
+    for (let i = 0; i < MAX_HANDOFF_HOPS - 1; i += 1) {
+      const res = await store.bindHandoff({
+        predecessorAgentId: `n-${i}`,
+        successorAgentId: `n-${i + 1}`,
+        handoffId: `h-${i}`,
+        epoch: null,
+        boundAt: "2027-01-01T00:00:00.000Z",
+      });
+      expect(res.ok).toBe(true);
+    }
+    const overflow = await store.bindHandoff({
+      predecessorAgentId: `n-${MAX_HANDOFF_HOPS - 1}`,
+      successorAgentId: `n-${MAX_HANDOFF_HOPS}`,
+      handoffId: "h-over",
+      epoch: null,
+      boundAt: "2027-01-01T00:00:00.000Z",
+    });
+    expect(overflow.ok).toBe(true);
+    const tooDeep = await store.bindHandoff({
+      predecessorAgentId: `n-${MAX_HANDOFF_HOPS}`,
+      successorAgentId: `n-${MAX_HANDOFF_HOPS + 1}`,
+      handoffId: "h-deep",
+      epoch: null,
+      boundAt: "2027-01-01T00:00:00.000Z",
+    });
+    expect(tooDeep).toMatchObject({ ok: false, errorCode: "HANDOFF_CYCLE" });
+  });
+
+  test("returns deduplicatedIds, checks expectedTargetAgentId atomically, enforces pinRecipient, and lists reverse predecessors", async () => {
+    const { store } = await adapter.create();
+    await store.enqueue(makeInput({ recipientId: "pred", id: "dup-1", fingerprint: "fp-same" }));
+    await store.enqueue(makeInput({ recipientId: "succ", id: "dup-1", fingerprint: "fp-same" }));
+    await store.enqueue(makeInput({ recipientId: "pred", id: "move-1", fingerprint: "fp-move" }));
+
+    const bound = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      handoffId: "h-dedup",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:00.000Z",
+      expectedTargetAgentId: "wrong-target",
+    });
+    expect(bound).toMatchObject({ ok: false, errorCode: "HANDOFF_CONFLICT" });
+    expect(await store.getHandoffLink("pred")).toBeNull();
+    expect((await store.listByRecipient("pred")).map((row) => row.id)).toEqual(["dup-1", "move-1"]);
+
+    const okBound = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      handoffId: "h-dedup",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:00.000Z",
+      expectedTargetAgentId: "succ",
+    });
+    expect(okBound).toMatchObject({
+      ok: true,
+      targetAgentId: "succ",
+      deduplicatedIds: ["dup-1"],
+    });
+    if (okBound.ok) {
+      expect(okBound.migratedRecords.map((row) => row.id)).toEqual(["move-1"]);
+    }
+
+    const pinned = await store.enqueue(
+      makeInput({ recipientId: "pred", id: "pinned-1", pinRecipient: true }),
+    );
+    expect(pinned).toEqual({ status: "redirect_forbidden", resolvedAgentId: "succ" });
+    expect((await store.listByRecipient("succ")).some((row) => row.id === "pinned-1")).toBe(false);
+
+    await store.bindHandoff({
+      predecessorAgentId: "root",
+      successorAgentId: "pred",
+      handoffId: "h-root",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:01.000Z",
+    });
+    await store.bindHandoff({
+      predecessorAgentId: "side",
+      successorAgentId: "succ",
+      handoffId: "h-side",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:02.000Z",
+    });
+    expect((await store.listPredecessorAgentIds("succ")).sort()).toEqual(["pred", "root", "side"]);
+  });
+
+  test("migrateQueuedForBoundPredecessor skipConflicts preserves both conflicting rows while migrating others", async () => {
+    const { store } = await adapter.create();
+    await store.enqueue(makeInput({ recipientId: "pred", id: "c-disp", fingerprint: "fp-a" }));
+    await store.markDispatching("pred", ["c-disp"], "2027-01-01T00:00:00.000Z");
+    await store.enqueue(makeInput({ recipientId: "succ", id: "c-disp", fingerprint: "fp-b" }));
+    await store.enqueue(makeInput({ recipientId: "pred", id: "ok-move", fingerprint: "fp-ok" }));
+    const bound = await store.bindHandoff({
+      predecessorAgentId: "pred",
+      successorAgentId: "succ",
+      handoffId: "h-skip-conflict",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:01.000Z",
+    });
+    expect(bound.ok).toBe(true);
+    await store.revertDispatching("pred", ["c-disp"]);
+
+    await expect(store.migrateQueuedForBoundPredecessor("pred")).rejects.toThrow(
+      "handoff_migration_fingerprint_conflict",
+    );
+    const migrated = await store.migrateQueuedForBoundPredecessor("pred", { skipConflicts: true });
+    expect(migrated).toMatchObject({
+      targetAgentId: "succ",
+      conflictedIds: ["c-disp"],
+    });
+    expect((await store.listByRecipient("pred")).map((r) => r.id)).toEqual(["c-disp"]);
+    expect((await store.listByRecipient("succ")).map((r) => r.id)).toEqual(["c-disp", "ok-move"]);
+    expect((await store.listByRecipient("succ"))[0]?.fingerprint).toBe("fp-b");
+  });
+
+  test("migrateQueuedForBoundPredecessor enforces expectedTargetAgentId and honors skipIds", async () => {
+    const { store } = await adapter.create();
+    // Leave both rows dispatching at bind time so both stay on pred2 when reverted.
+    await store.enqueue(makeInput({ recipientId: "pred2", id: "skip-tomb", fingerprint: "fp-1" }));
+    await store.enqueue(makeInput({ recipientId: "pred2", id: "move-ok", fingerprint: "fp-2" }));
+    await store.markDispatching("pred2", ["skip-tomb", "move-ok"], "2027-01-01T00:00:01.000Z");
+    await store.enqueue(makeInput({ recipientId: "succ2", id: "skip-tomb", fingerprint: "fp-1" }));
+    await store.bindHandoff({
+      predecessorAgentId: "pred2",
+      successorAgentId: "succ2",
+      handoffId: "h-cas-skip-2",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:02.000Z",
+    });
+    await store.revertDispatching("pred2", ["skip-tomb", "move-ok"]);
+
+    await expect(
+      store.migrateQueuedForBoundPredecessor("pred2", { expectedTargetAgentId: "other-target" }),
+    ).rejects.toThrow("handoff_migration_target_changed");
+    expect((await store.listByRecipient("pred2")).map((r) => r.id).sort()).toEqual([
+      "move-ok",
+      "skip-tomb",
+    ]);
+
+    const migrated = await store.migrateQueuedForBoundPredecessor("pred2", {
+      skipIds: ["skip-tomb"],
+    });
+    expect(migrated).toMatchObject({
+      targetAgentId: "succ2",
+      deduplicatedIds: [],
+      conflictedIds: [],
+    });
+    expect(migrated?.migratedRecords.map((r) => r.id)).toEqual(["move-ok"]);
+    expect((await store.listByRecipient("pred2")).map((r) => r.id)).toEqual(["skip-tomb"]);
+    expect((await store.listByRecipient("succ2")).map((r) => r.id).sort()).toEqual([
+      "move-ok",
+      "skip-tomb",
+    ]);
+  });
+
+  test("bindHandoff honors skipIds on both fresh bind and idempotent retry", async () => {
+    const { store } = await adapter.create();
+    await store.enqueue(makeInput({ recipientId: "bp", id: "skip-fresh", fingerprint: "fp-s" }));
+    await store.enqueue(makeInput({ recipientId: "bp", id: "move-fresh", fingerprint: "fp-m" }));
+    await store.enqueue(makeInput({ recipientId: "bp", id: "skip-retry", fingerprint: "fp-r" }));
+    await store.markDispatching("bp", ["skip-retry"], "2027-01-01T00:00:00.500Z");
+    await store.enqueue(makeInput({ recipientId: "bs", id: "skip-fresh", fingerprint: "fp-c" }));
+    await store.enqueue(makeInput({ recipientId: "bs", id: "skip-retry", fingerprint: "fp-r" }));
+
+    const fresh = await store.bindHandoff({
+      predecessorAgentId: "bp",
+      successorAgentId: "bs",
+      handoffId: "h-skip-bind",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:01.000Z",
+      skipIds: ["skip-fresh"],
+    });
+    expect(fresh.ok).toBe(true);
+    if (!fresh.ok) throw new Error("expected bind success");
+    expect(fresh.idempotent).toBe(false);
+    expect(fresh.migratedRecords.map((r) => r.id)).toEqual(["move-fresh"]);
+    expect(fresh.deduplicatedIds).toEqual([]);
+    expect((await store.listByRecipient("bp")).map((r) => r.id).sort()).toEqual([
+      "skip-fresh",
+      "skip-retry",
+    ]);
+
+    // Revert skip-retry to queued on bp; retry with skipIds must NOT deduplicate/delete it.
+    await store.revertDispatching("bp", ["skip-retry"]);
+    const retrySkipped = await store.bindHandoff({
+      predecessorAgentId: "bp",
+      successorAgentId: "bs",
+      handoffId: "h-skip-bind",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:02.000Z",
+      skipIds: ["skip-fresh", "skip-retry"],
+    });
+    expect(retrySkipped.ok).toBe(true);
+    if (!retrySkipped.ok) throw new Error("expected retry success");
+    expect(retrySkipped.idempotent).toBe(true);
+    expect(retrySkipped.migratedRecords).toEqual([]);
+    expect(retrySkipped.deduplicatedIds).toEqual([]);
+    expect((await store.listByRecipient("bp")).map((r) => r.id).sort()).toEqual([
+      "skip-fresh",
+      "skip-retry",
+    ]);
+
+    // Once skip-retry leaves skipIds, the idempotent retry deduplicates it cleanly.
+    const retryUnprotected = await store.bindHandoff({
+      predecessorAgentId: "bp",
+      successorAgentId: "bs",
+      handoffId: "h-skip-bind",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:03.000Z",
+      skipIds: ["skip-fresh"],
+    });
+    expect(retryUnprotected.ok).toBe(true);
+    if (!retryUnprotected.ok) throw new Error("expected retry success");
+    expect(retryUnprotected.idempotent).toBe(true);
+    expect(retryUnprotected.deduplicatedIds).toEqual(["skip-retry"]);
+    expect((await store.listByRecipient("bp")).map((r) => r.id)).toEqual(["skip-fresh"]);
+  });
 });
 
 describe("createSqliteAgentMessageQueueStore persistence & schema", () => {
@@ -892,7 +1284,7 @@ describe("createSqliteAgentMessageQueueStore persistence & schema", () => {
         "agent_message_queues",
       ),
     );
-    expect(version).toEqual({ version: 2, min_reader_version: 1 });
+    expect(version).toEqual({ version: 4, min_reader_version: 1 });
 
     const store = createSqliteAgentMessageQueueStore(database);
     expect(await store.listByRecipient("agent-1")).toEqual([]);

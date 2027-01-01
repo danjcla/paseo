@@ -4,6 +4,7 @@ import { registerPluginTools } from "./plugin-tools.js";
 import { isExternalReviewLabels } from "../agent-messages/index.js";
 import type { AgentSubscriptions, InitialTargetState } from "../agent-subscriptions/index.js";
 import {
+  AgentQueueNonEmptyError,
   projectAgentMessageReceipt,
   toQueuedSender,
   type AgentMessageDelivery,
@@ -1044,6 +1045,11 @@ function createToolCatalog(
             serverId: destination,
             error: error instanceof Error ? error.message : String(error),
             ...(error instanceof Error && "code" in error ? { code: error.code } : {}),
+            ...(error instanceof Error &&
+            "undeliveredCount" in error &&
+            typeof error.undeliveredCount === "number"
+              ? { undeliveredCount: error.undeliveredCount }
+              : {}),
             ...(error instanceof Error && "outcome" in error ? { outcome: error.outcome } : {}),
           };
           return {
@@ -2621,6 +2627,9 @@ function createToolCatalog(
         status: AgentStatusEnum,
         subscribed: z.boolean().optional(),
         guidance: z.string().optional(),
+        resolvedAgentId: z.string().optional(),
+        forwardedFromAgentId: z.string().optional(),
+        hopCount: z.number().int().nonnegative().optional(),
       },
     },
     async (input) => {
@@ -2634,7 +2643,12 @@ function createToolCatalog(
         notifyOnFinish: _notifyOnFinish,
         activeTurnBehavior,
       } = input;
-      const agentId = await resolveToolAgentId(requestedAgentId);
+      const baseAgentId = await resolveToolAgentId(requestedAgentId);
+      const handoff = await agentMessages().resolveHandoffTarget(baseAgentId);
+      const agentId =
+        handoff.hopCount > 0
+          ? await resolveToolAgentId(handoff.resolvedAgentId)
+          : handoff.resolvedAgentId;
       const systemOrigin = resolveSystemOrigin(input);
       const useQueue = shouldQueuePrompt({
         callerAgentId,
@@ -2655,18 +2669,46 @@ function createToolCatalog(
             targetAgentId: agentId,
           }) ?? false)
         : false;
+      const pinForCallerCeiling = sessionMode !== undefined;
+      function computeToolForwarding(route?: { resolvedAgentId?: string; hopCount?: number }) {
+        const extraHops =
+          route?.resolvedAgentId && route.resolvedAgentId !== handoff.resolvedAgentId
+            ? (route.hopCount ?? 1)
+            : 0;
+        const finalResolvedAgentId =
+          extraHops > 0 && route?.resolvedAgentId ? route.resolvedAgentId : handoff.resolvedAgentId;
+        const totalHops = handoff.hopCount + extraHops;
+        return {
+          finalResolvedAgentId,
+          fields:
+            totalHops > 0
+              ? {
+                  resolvedAgentId: finalResolvedAgentId,
+                  forwardedFromAgentId: baseAgentId,
+                  hopCount: totalHops,
+                }
+              : {},
+        };
+      }
       function formatReceiptResponse(receipt: AgentMessageReceipt) {
-        const projected = projectAgentMessageReceipt(receipt);
+        const {
+          resolvedAgentId: _resolvedAgentId,
+          forwardedFromAgentId: _forwardedFromAgentId,
+          hopCount: _hopCount,
+          ...projected
+        } = projectAgentMessageReceipt(receipt);
         const baseGuidance = callerAgentId ? projected.guidance : TOP_LEVEL_QUEUED_PROMPT_GUIDANCE;
         const guidance = callerAgentId
           ? `${baseGuidance} ${promptSubscriptionGuidance(subscribed, callerAgentId)}`
           : baseGuidance;
+        const forwarding = computeToolForwarding(receipt);
         return {
           content: [],
           structuredContent: {
             success: true,
             ...projected,
-            status: agentManager.getAgent(agentId)?.lifecycle ?? "idle",
+            ...forwarding.fields,
+            status: agentManager.getAgent(forwarding.finalResolvedAgentId)?.lifecycle ?? "idle",
             subscribed,
             guidance,
           },
@@ -2686,6 +2728,7 @@ function createToolCatalog(
           maxQueueWaitMs,
           originTransport,
           activeTurnBehavior: resolveQueuedBehavior(activeTurnBehavior, systemOrigin),
+          ...(pinForCallerCeiling ? { pinRecipient: true } : {}),
           unarchive: false,
         });
         if (systemOrigin) {
@@ -2712,6 +2755,7 @@ function createToolCatalog(
         source: undefined,
         sessionMode,
         activeTurnBehavior,
+        ...(pinForCallerCeiling ? { pinRecipient: true } : {}),
         logger: childLogger,
       }).catch((error) => {
         if (error instanceof AgentNotFoundError) {
@@ -2725,14 +2769,20 @@ function createToolCatalog(
         return formatReceiptResponse(dispatch.receipt);
       }
       const { disposition } = dispatch;
+      const forwarding = computeToolForwarding(dispatch);
       if (dispatch.disposition === "turn_started") {
-        await waitForAgentRunStartWithTimeout(agentManager, agentId, dispatch.started);
+        await waitForAgentRunStartWithTimeout(
+          agentManager,
+          forwarding.finalResolvedAgentId,
+          dispatch.started,
+        );
       }
-      const currentSnapshot = agentManager.getAgent(agentId);
+      const currentSnapshot = agentManager.getAgent(forwarding.finalResolvedAgentId);
 
       const responseData = {
         success: true,
         disposition,
+        ...forwarding.fields,
         status: currentSnapshot?.lifecycle ?? "idle",
         subscribed,
         guidance: callerAgentId
@@ -3213,28 +3263,53 @@ function createToolCatalog(
     {
       title: "Archive agent",
       description:
-        "Archive an agent (soft-delete). The agent is interrupted if running and removed from the active list.",
+        "Archive an agent (soft-delete). The agent is interrupted if running and removed from the active list. Refuses with AGENT_QUEUE_NONEMPTY when undelivered queued messages remain without a bound successor unless force is true.",
       inputSchema: {
         agentId: AGENT_ID_INPUT_SCHEMA,
+        force: z
+          .boolean()
+          .optional()
+          .describe(
+            "Force archive even if undelivered queued messages remain without a bound successor.",
+          ),
       },
       outputSchema: {
         success: z.boolean(),
       },
     },
-    async ({ agentId: requestedAgentId }) => {
+    async ({ agentId: requestedAgentId, force }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
-      await archiveAgentCommand(
-        {
-          agentManager,
-          agentStorage,
-          logger: childLogger,
-        },
-        agentId,
-        {
-          ...(callerAgentId ? { actorAgentId: callerAgentId } : {}),
-          caller: resolveToolCaller(),
-        },
-      );
+      try {
+        await archiveAgentCommand(
+          {
+            agentManager,
+            agentStorage,
+            logger: childLogger,
+          },
+          agentId,
+          {
+            ...(callerAgentId ? { actorAgentId: callerAgentId } : {}),
+            caller: resolveToolCaller(),
+            ...(force === true ? { force: true } : {}),
+          },
+        );
+      } catch (error) {
+        if (error instanceof AgentQueueNonEmptyError) {
+          const failure = {
+            code: error.code,
+            undeliveredCount: error.undeliveredCount,
+            error: error.message,
+          };
+          return {
+            isError: true,
+            content: [
+              { type: "text", text: JSON.stringify({ ...failure, message: error.message }) },
+            ],
+            structuredContent: ensureValidJson(failure),
+          };
+        }
+        throw error;
+      }
       return {
         content: [],
         structuredContent: ensureValidJson({ success: true }),

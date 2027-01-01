@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { deriveAgentStateBucket } from "@getpaseo/protocol/agent-state-bucket";
+import { AgentHandoffScopeError } from "../agent/agent-messages/index.js";
 import { AgentManager } from "../agent/agent-manager.js";
 import {
   TestAgentStorage as AgentStorage,
@@ -4164,5 +4165,236 @@ describe("ScheduleService", () => {
     now = new Date("2026-01-01T00:01:00.000Z");
     expect(await service.completeForAgent(agentId)).toBe(1);
     expect(await service.completeForAgent(agentId)).toBe(0);
+  });
+
+  test("preserves and redirects agent-targeted schedules across handoff bind and predecessor archive", async () => {
+    const predId = "44444444-4444-4444-8444-444444444444";
+    const succId = "55555555-5555-4555-8555-555555555555";
+    await agentStorage.upsert({
+      id: predId,
+      provider: "codex",
+      cwd: tempDir,
+      modeId: "default",
+      model: null,
+      thinkingOptionId: null,
+      title: "Pred",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: "2026-01-01T00:00:30.000Z",
+      labels: {},
+    } as never);
+    await agentStorage.upsert({
+      id: succId,
+      provider: "codex",
+      cwd: tempDir,
+      modeId: "default",
+      model: null,
+      thinkingOptionId: null,
+      title: "Succ",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: null,
+      labels: {},
+    } as never);
+
+    let bound = true;
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      resolveHandoffTarget: async (id) =>
+        bound && id === predId
+          ? {
+              requestedAgentId: predId,
+              resolvedAgentId: succId,
+              forwardedFromAgentId: predId,
+              hopCount: 1,
+              chain: [predId, succId],
+            }
+          : { requestedAgentId: id, resolvedAgentId: id, hopCount: 0, chain: [id] },
+    });
+
+    const created = await service.create({
+      prompt: "check status",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: { type: "agent", agentId: predId },
+    });
+
+    // Startup sweep keeps schedule active because bound successor is active.
+    await service.recover();
+    expect((await service.inspect(created.id)).status).toBe("active");
+
+    // Archiving pred does not complete schedule while succ is active.
+    expect(await service.completeForAgent(predId)).toBe(0);
+    expect((await service.inspect(created.id)).status).toBe("active");
+
+    // Archiving terminal succ completes the schedule.
+    await agentStorage.upsert({
+      id: succId,
+      provider: "codex",
+      cwd: tempDir,
+      modeId: "default",
+      model: null,
+      thinkingOptionId: null,
+      title: "Succ",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:01:00.000Z",
+      archivedAt: "2026-01-01T00:01:00.000Z",
+      labels: {},
+    } as never);
+    expect(await service.completeForAgent(succId)).toBe(1);
+    expect((await service.inspect(created.id)).status).toBe("completed");
+    bound = false;
+    await service.stop();
+  });
+
+  test("pinned manual runOnce rejects handoff drift without leaking target while periodic tick follows handoff", async () => {
+    const predId = "66666666-6666-4666-8666-666666666666";
+    const succId = "77777777-7777-4777-8777-777777777777";
+    const manager = new AgentManager({
+      logger: createTestLogger(),
+      clients: createTestAgentClients(),
+      registry: agentStorage,
+    });
+    await manager.createAgent({ provider: "codex", cwd: tempDir }, predId, {
+      workspaceId: "wks_sched_drift",
+    });
+    await manager.createAgent({ provider: "codex", cwd: tempDir }, succId, {
+      workspaceId: "wks_sched_drift",
+    });
+    const steerSpy = vi.spyOn(manager, "steerOrReplaceActiveTurn");
+
+    let resolveCount = 0;
+    let mode: "before_run" | "mid_run" | "follow" = "before_run";
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: manager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      resolveHandoffTarget: async (id) => {
+        resolveCount += 1;
+        const shouldRedirect =
+          id === predId && (mode === "before_run" || mode === "follow" || resolveCount >= 2);
+        return shouldRedirect
+          ? {
+              requestedAgentId: predId,
+              resolvedAgentId: succId,
+              forwardedFromAgentId: predId,
+              hopCount: 1,
+              chain: [predId, succId],
+            }
+          : { requestedAgentId: id, resolvedAgentId: id, hopCount: 0, chain: [id] };
+      },
+    });
+    await service.recover();
+    await service.start();
+    try {
+      const created = await service.create({
+        prompt: "check handoff drift",
+        cadence: { type: "every", everyMs: 60_000 },
+        target: { type: "agent", agentId: predId },
+        runOnCreate: false,
+      });
+
+      // Drift before runSchedule records a run: throws before creating any run entry.
+      await expect(service.runOnce(created.id, { pinnedAgentId: predId })).rejects.toThrow(
+        AgentHandoffScopeError,
+      );
+      expect((await service.inspect(created.id)).runs).toEqual([]);
+      expect(steerSpy).not.toHaveBeenCalled();
+
+      // Drift between runSchedule pre-check and executeAgentSchedule pre-dispatch: records sanitized failure.
+      mode = "mid_run";
+      resolveCount = 0;
+      await expect(service.runOnce(created.id, { pinnedAgentId: predId })).rejects.toThrow(
+        AgentHandoffScopeError,
+      );
+      const afterMidDrift = await service.inspect(created.id);
+      expect(afterMidDrift.runs).toHaveLength(1);
+      expect(afterMidDrift.runs[0]).toMatchObject({
+        status: "failed",
+        agentId: succId,
+        error: "Schedule target changed outside caller scope",
+      });
+      expect(afterMidDrift.runs[0]?.error).not.toContain(succId);
+      expect(steerSpy).not.toHaveBeenCalled();
+
+      // Periodic tick (unpinned) continues following the handoff to succ.
+      mode = "follow";
+      now = new Date(now.getTime() + 60_000);
+      await service.tick();
+      expect(steerSpy.mock.calls.map((call) => call[0])).toEqual([succId]);
+      const afterTick = await service.inspect(created.id);
+      expect(afterTick.runs.at(-1)).toMatchObject({ status: "succeeded", agentId: succId });
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("pinned runOnce holds single-run reservation synchronously across async target resolution", async () => {
+    const predId = "88888888-8888-4888-8888-888888888888";
+    const manager = new AgentManager({
+      logger: createTestLogger(),
+      clients: createTestAgentClients(),
+      registry: agentStorage,
+    });
+    await manager.createAgent({ provider: "codex", cwd: tempDir }, predId, {
+      workspaceId: "wks_sched_reserve",
+    });
+    const steerSpy = vi.spyOn(manager, "steerOrReplaceActiveTurn");
+
+    let enteredResolve!: () => void;
+    const resolveEntered = new Promise<void>((r) => {
+      enteredResolve = r;
+    });
+    let releaseResolve!: () => void;
+    const resolveGate = new Promise<void>((r) => {
+      releaseResolve = r;
+    });
+    let holdOnce = true;
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: manager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      resolveHandoffTarget: async (id) => {
+        if (holdOnce) {
+          holdOnce = false;
+          enteredResolve();
+          await resolveGate;
+        }
+        return { requestedAgentId: id, resolvedAgentId: id, hopCount: 0, chain: [id] };
+      },
+    });
+    await service.recover();
+    await service.start();
+    try {
+      const created = await service.create({
+        prompt: "single run reserve",
+        cadence: { type: "every", everyMs: 60_000 },
+        target: { type: "agent", agentId: predId },
+        runOnCreate: false,
+      });
+
+      const firstRun = service.runOnce(created.id, { pinnedAgentId: predId });
+      await resolveEntered;
+      await expect(service.runOnce(created.id, { pinnedAgentId: predId })).rejects.toThrow(
+        "is already running",
+      );
+      now = new Date(now.getTime() + 60_000);
+      await service.tick();
+      releaseResolve();
+      await firstRun;
+      expect(steerSpy).toHaveBeenCalledTimes(1);
+      expect((await service.inspect(created.id)).runs).toHaveLength(1);
+    } finally {
+      await service.stop();
+    }
   });
 });

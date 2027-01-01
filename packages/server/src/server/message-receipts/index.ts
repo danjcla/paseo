@@ -11,6 +11,8 @@ const PRUNE_BATCH_SIZE = 5000;
 
 interface SendMessageInput {
   agentId: string;
+  /** Prior predecessor IDs along a handoff chain checked for dedup before sending. */
+  aliasAgentIds?: readonly string[];
   messageId: string;
   request: unknown;
   /**
@@ -24,6 +26,8 @@ interface SendMessageInput {
 
 type AcceptMessageInput = {
   agentId: string;
+  /** Prior predecessor IDs along a handoff chain checked for dedup before admitting. */
+  aliasAgentIds?: readonly string[];
   messageId: string;
   resolveLegacyFingerprint?: () => Promise<string | undefined>;
   /** Saves the message with its new owner. */
@@ -94,7 +98,8 @@ export class MessageReceipts {
 
   send(input: SendMessageInput): Promise<void> {
     const key = receiptKey(input);
-    return this.exclusive(key, () => this.sendOnce(key, input));
+    const allKeys = collectReceiptKeys(input);
+    return this.exclusiveMany(allKeys, () => this.sendOnce(key, allKeys, input));
   }
 
   /**
@@ -102,11 +107,11 @@ export class MessageReceipts {
    * again, and no receipt is written until that owner calls `complete`.
    */
   accept(input: AcceptMessageInput): Promise<void> {
-    const key = receiptKey(input);
-    return this.exclusive(key, async () => {
+    const allKeys = collectReceiptKeys(input);
+    return this.exclusiveMany(allKeys, async () => {
       const resolveFingerprint = async () =>
         digest("resolveRequest" in input ? await input.resolveRequest() : input.request);
-      if (!(await this.isDelivered(key, resolveFingerprint, input.resolveLegacyFingerprint)))
+      if (!(await this.isAnyDelivered(allKeys, resolveFingerprint, input.resolveLegacyFingerprint)))
         await input.admit();
     });
   }
@@ -135,6 +140,33 @@ export class MessageReceipts {
     return result;
   }
 
+  /** Acquire per-key locks sequentially in sorted order so multi-key alias checks cannot deadlock. */
+  private exclusiveMany(keys: readonly string[], action: () => Promise<void>): Promise<void> {
+    if (keys.length === 1) {
+      return this.exclusive(keys[0]!, action);
+    }
+    const sorted = Array.from(new Set(keys)).sort();
+    const run = (index: number): Promise<void> => {
+      if (index >= sorted.length) return action();
+      return this.exclusive(sorted[index]!, () => run(index + 1));
+    };
+    return run(0);
+  }
+
+  private async isAnyDelivered(
+    keys: readonly string[],
+    fingerprint: () => Promise<string> | string,
+    resolveLegacyFingerprint?: () => Promise<string | undefined>,
+  ): Promise<boolean> {
+    let delivered = false;
+    for (const key of keys) {
+      if (await this.isDelivered(key, fingerprint, resolveLegacyFingerprint)) {
+        delivered = true;
+      }
+    }
+    return delivered;
+  }
+
   private async isDelivered(
     key: string,
     fingerprint: () => Promise<string> | string,
@@ -153,15 +185,33 @@ export class MessageReceipts {
     throw new Error("agent_request_outcome_unknown");
   }
 
-  private async sendOnce(key: string, input: SendMessageInput): Promise<void> {
+  private async sendOnce(
+    key: string,
+    allKeys: readonly string[],
+    input: SendMessageInput,
+  ): Promise<void> {
     const fingerprint = digest(input.request);
-    if (await this.isDelivered(key, () => fingerprint)) return;
+    if (await this.isAnyDelivered(allKeys, () => fingerprint)) return;
     const receipt = { fingerprint, agentId: input.agentId };
     const outcome = await input.send(async () =>
       this.table.save(key, { ...receipt, state: "pending" }),
     );
     if (outcome !== "queued") this.table.save(key, { ...receipt, state: "completed" });
   }
+}
+
+function collectReceiptKeys(input: {
+  agentId: string;
+  aliasAgentIds?: readonly string[];
+  messageId: string;
+}): string[] {
+  const keys = [receiptKey({ agentId: input.agentId, messageId: input.messageId })];
+  for (const aliasId of input.aliasAgentIds ?? []) {
+    if (aliasId !== input.agentId) {
+      keys.push(receiptKey({ agentId: aliasId, messageId: input.messageId }));
+    }
+  }
+  return keys;
 }
 
 // Preserve the existing on-disk identity and shape across daemon upgrades.

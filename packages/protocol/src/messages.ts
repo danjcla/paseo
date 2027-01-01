@@ -1374,6 +1374,7 @@ export const DeleteAgentRequestMessageSchema = z.object({
 export const ArchiveAgentRequestMessageSchema = z.object({
   type: z.literal("archive_agent_request"),
   agentId: z.string(),
+  force: z.boolean().optional(),
   requestId: z.string(),
 });
 
@@ -2763,6 +2764,23 @@ export const AgentQueuePromoteRequestMessageSchema = z.object({
   messageId: z.string(),
   activeTurnBehavior: ActiveTurnBehaviorSchema,
   requestId: z.string(),
+});
+
+export const AgentHandoffBindErrorCodeSchema = z.enum([
+  "HANDOFF_CONFLICT",
+  "HANDOFF_CYCLE",
+  "AGENT_NOT_FOUND",
+  "INVALID_HANDOFF",
+]);
+export type AgentHandoffBindErrorCode = z.infer<typeof AgentHandoffBindErrorCodeSchema>;
+
+export const AgentHandoffBindRequestMessageSchema = z.object({
+  type: z.literal("agent.handoff.bind.request"),
+  requestId: z.string(),
+  predecessorAgentId: z.string(),
+  successorAgentId: z.string(),
+  handoffId: z.string(),
+  epoch: z.number().int().nonnegative().nullable().optional(),
 });
 
 export const ProviderSubagentTimelineRequestMessageSchema = z.object({
@@ -4699,6 +4717,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   LiveHeartbeatSyncRequestMessageSchema,
   AgentQueueWithdrawRequestMessageSchema,
   AgentQueuePromoteRequestMessageSchema,
+  AgentHandoffBindRequestMessageSchema,
   ProviderSubagentTimelineRequestMessageSchema,
   SetAgentTimelineSubscriptionRequestMessageSchema,
   AgentForkContextRequestMessageSchema,
@@ -5100,6 +5119,8 @@ export const ServerInfoStatusPayloadSchema = z
         forgeSearch: z.boolean().optional(),
         // COMPAT(daemonStatusRpc): added in v0.1.76, remove gate after 2026-11-18.
         daemonStatusRpc: z.boolean().optional(),
+        // COMPAT(agentHandoffBind): added in Fork 16 Milestone 1, remove gate once daemon floor includes handoff bind.
+        agentHandoffBind: z.boolean().optional(),
         tailscale: z.boolean().optional(),
         // COMPAT(connectedClients): added in v0.19.0, remove gate after 2027-06-01.
         connectedClients: z.boolean().optional(),
@@ -5420,6 +5441,7 @@ export const RpcErrorMessageSchema = z.object({
     requestType: z.string().optional(),
     error: z.string(),
     code: z.string().optional(),
+    undeliveredCount: z.number().int().nonnegative().optional(),
   }),
 });
 
@@ -6586,6 +6608,25 @@ export const AgentQueuePromoteResponseMessageSchema = z.object({
   }),
 });
 
+export const AgentHandoffBindResponseMessageSchema = z.object({
+  type: z.literal("agent.handoff.bind.response"),
+  payload: z.object({
+    requestId: z.string(),
+    ok: z.boolean(),
+    predecessorAgentId: z.string(),
+    successorAgentId: z.string(),
+    handoffId: z.string(),
+    epoch: z.number().int().nonnegative().nullable(),
+    boundAt: z.string().nullable(),
+    idempotent: z.boolean(),
+    migratedCount: z.number().int().nonnegative(),
+    migratedMessageIds: z.array(z.string()),
+    alreadyBoundTo: z.string().optional(),
+    error: z.string().optional(),
+    errorCode: AgentHandoffBindErrorCodeSchema.optional(),
+  }),
+});
+
 export const ProviderSubagentTimelineResponseMessageSchema = z.object({
   type: z.literal("agent.provider_subagents.timeline.get.response"),
   payload: z.object({
@@ -6842,6 +6883,12 @@ export const SendAgentMessageResponseMessageSchema = z.object({
     activeTurnBehavior: AgentActiveTurnBehaviorSchema.optional(),
     /** What happened to the message, and how the sender can change it. */
     guidance: z.string().optional(),
+    /** Final resolved recipient when the message was forwarded across a handoff link. */
+    resolvedAgentId: z.string().optional(),
+    /** Original requested predecessor when forwarded across a handoff link. */
+    forwardedFromAgentId: z.string().optional(),
+    /** Number of handoff hops traversed when forwarded. */
+    hopCount: z.number().int().nonnegative().optional(),
     error: z.string().nullable(),
   }),
 });
@@ -9439,6 +9486,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   AgentQueueSyncResponseMessageSchema,
   AgentQueueWithdrawResponseMessageSchema,
   AgentQueuePromoteResponseMessageSchema,
+  AgentHandoffBindResponseMessageSchema,
   AgentQueueUpdateMessageSchema,
   ArchivedWorkspaceHeadSyncResponseMessageSchema,
   ArchivedWorkspaceHeadUpdateMessageSchema,

@@ -1,5 +1,7 @@
 import {
   MAX_AGENT_QUEUE_DEPTH,
+  type BindHandoffStoreInput,
+  type BindHandoffStoreResult,
   type EnqueueStoreInput,
   type EnqueueStoreResult,
   type PersistedQueuedMessage,
@@ -473,4 +475,42 @@ export function clearQueue(
     changed: true,
     result: removed,
   };
+}
+
+export function validateBindHandoffInput(
+  input: BindHandoffStoreInput,
+): Extract<BindHandoffStoreResult, { ok: false }> | null {
+  const { predecessorAgentId, successorAgentId, handoffId, epoch } = input;
+  if (!predecessorAgentId || !successorAgentId || !handoffId.trim()) {
+    return {
+      ok: false,
+      errorCode: "INVALID_HANDOFF",
+      error: "predecessorAgentId, successorAgentId, and handoffId must be non-empty",
+    };
+  }
+  try {
+    assertValidRecipientId(predecessorAgentId);
+    assertValidRecipientId(successorAgentId);
+  } catch (error) {
+    return {
+      ok: false,
+      errorCode: "INVALID_HANDOFF",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+  if (epoch !== null && (!Number.isInteger(epoch) || epoch < 0)) {
+    return {
+      ok: false,
+      errorCode: "INVALID_HANDOFF",
+      error: "epoch must be null or a non-negative integer",
+    };
+  }
+  if (predecessorAgentId === successorAgentId) {
+    return {
+      ok: false,
+      errorCode: "HANDOFF_CYCLE",
+      error: "Cannot bind an agent to itself",
+    };
+  }
+  return null;
 }

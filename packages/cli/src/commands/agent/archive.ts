@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { DaemonRpcError } from "@getpaseo/client";
 import { connectToDaemon } from "../../utils/client.js";
 import { resolveAgentEntry, type AgentLookupClient } from "../../utils/agent-directory.js";
 import type {
@@ -29,7 +30,10 @@ export function addArchiveOptions(cmd: Command): Command {
   return cmd
     .description("Archive an agent (soft-delete)")
     .argument("<id>", "Agent ID, prefix, or name")
-    .option("--force", "Force archive running agent (interrupts active run first)");
+    .option(
+      "--force",
+      "Archive even with queued messages or an active run (discards unbound queued messages and interrupts the run)",
+    );
 }
 
 export interface AgentArchiveOptions extends CommandOptions {
@@ -40,7 +44,7 @@ export interface AgentArchiveOptions extends CommandOptions {
 export type AgentArchiveCommandResult = SingleResult<AgentArchiveResult>;
 
 export interface AgentArchiveClient extends AgentLookupClient {
-  archiveAgent(agentId: string): Promise<{ archivedAt: string }>;
+  archiveAgent(agentId: string, options?: { force?: boolean }): Promise<{ archivedAt: string }>;
   close(): Promise<void>;
 }
 
@@ -99,13 +103,15 @@ export async function archiveAgent(
         code: "AGENT_RUNNING",
         message: `Agent ${agentId.slice(0, 7)} is currently running`,
         details:
-          "Use --force to archive a running agent (it will interrupt the active run), or stop it first with: paseo agent stop. Use paseo agent delete to hard-delete it.",
+          "Use --force to archive a running agent (interrupts the active run and discards unbound queued messages), or stop it first with: paseo agent stop. Use paseo agent delete to hard-delete it.",
       };
       throw error;
     }
 
     // Archive the agent
-    const result = await client.archiveAgent(agentId);
+    const result = options.force
+      ? await client.archiveAgent(agentId, { force: true })
+      : await client.archiveAgent(agentId);
 
     await client.close();
 
@@ -123,6 +129,16 @@ export async function archiveAgent(
 
     // Re-throw CommandError as-is
     if (err && typeof err === "object" && "code" in err) {
+      if (err instanceof DaemonRpcError && err.code === "AGENT_QUEUE_NONEMPTY") {
+        const error: CommandError & { undeliveredCount?: number } = {
+          code: "AGENT_QUEUE_NONEMPTY",
+          message: err.userMessage,
+          ...(err.undeliveredCount !== undefined ? { undeliveredCount: err.undeliveredCount } : {}),
+          details:
+            "Bind a successor via agent.handoff.bind.request, drain queued messages, or pass --force to discard them.",
+        };
+        throw error;
+      }
       throw err;
     }
 

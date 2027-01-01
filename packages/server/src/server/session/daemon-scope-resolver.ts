@@ -32,6 +32,7 @@ export function createDaemonScopeResolver(deps: {
   agentStorage: AgentStorage;
   getTerminal: SessionScopeResolverDeps["getTerminal"];
   getScheduleTarget: SessionScopeResolverDeps["getScheduleTarget"];
+  resolveHandoffAgentId?: SessionScopeResolverDeps["resolveHandoffAgentId"];
 }): SessionScopeResolver {
   const { authorization, projectRegistry, workspaceRegistry, agentManager, agentStorage } = deps;
   return createSessionScopeResolver({
@@ -108,5 +109,6 @@ export function createDaemonScopeResolver(deps: {
     },
     getTerminal: deps.getTerminal,
     getScheduleTarget: deps.getScheduleTarget,
+    resolveHandoffAgentId: deps.resolveHandoffAgentId,
   });
 }

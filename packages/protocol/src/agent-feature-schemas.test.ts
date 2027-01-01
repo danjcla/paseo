@@ -2,7 +2,13 @@ import { describe, expect, it } from "vitest";
 
 import {
   AgentFeatureSchema,
+  AgentHandoffBindRequestMessageSchema,
+  AgentHandoffBindResponseMessageSchema,
   AgentSnapshotPayloadSchema,
+  ArchiveAgentRequestMessageSchema,
+  RpcErrorMessageSchema,
+  SendAgentMessageResponseMessageSchema,
+  ServerInfoStatusPayloadSchema,
   SetAgentFeatureRequestMessageSchema,
   SetAgentFeatureResponseMessageSchema,
 } from "./messages.js";
@@ -232,5 +238,120 @@ describe("agent feature schemas", () => {
     expect(parsed.capabilities.supportsRewindConversation).toBe(false);
     expect(parsed.capabilities.supportsRewindFiles).toBe(false);
     expect(parsed.capabilities.supportsRewindBoth).toBe(false);
+  });
+});
+
+describe("same-host handoff bind and forwarding schemas", () => {
+  it("parses agent.handoff.bind.request with and without epoch", () => {
+    expect(
+      AgentHandoffBindRequestMessageSchema.parse({
+        type: "agent.handoff.bind.request",
+        requestId: "req-1",
+        predecessorAgentId: "pred-1",
+        successorAgentId: "succ-1",
+        handoffId: "hoff-1",
+        epoch: 9,
+      }),
+    ).toMatchObject({ epoch: 9 });
+
+    expect(
+      AgentHandoffBindRequestMessageSchema.parse({
+        type: "agent.handoff.bind.request",
+        requestId: "req-2",
+        predecessorAgentId: "pred-1",
+        successorAgentId: "succ-1",
+        handoffId: "hoff-1",
+      }).epoch,
+    ).toBeUndefined();
+  });
+
+  it("parses agent.handoff.bind.response for success and refusal codes", () => {
+    expect(
+      AgentHandoffBindResponseMessageSchema.parse({
+        type: "agent.handoff.bind.response",
+        payload: {
+          requestId: "req-1",
+          ok: true,
+          predecessorAgentId: "pred-1",
+          successorAgentId: "succ-1",
+          handoffId: "hoff-1",
+          epoch: null,
+          boundAt: "2027-01-01T00:00:00.000Z",
+          idempotent: false,
+          migratedCount: 2,
+          migratedMessageIds: ["m1", "m2"],
+        },
+      }).payload.migratedCount,
+    ).toBe(2);
+
+    expect(
+      AgentHandoffBindResponseMessageSchema.parse({
+        type: "agent.handoff.bind.response",
+        payload: {
+          requestId: "req-2",
+          ok: false,
+          predecessorAgentId: "pred-1",
+          successorAgentId: "succ-2",
+          handoffId: "hoff-2",
+          epoch: 10,
+          boundAt: null,
+          idempotent: false,
+          migratedCount: 0,
+          migratedMessageIds: [],
+          alreadyBoundTo: "succ-1",
+          error: "conflict",
+          errorCode: "HANDOFF_CONFLICT",
+        },
+      }).payload.alreadyBoundTo,
+    ).toBe("succ-1");
+  });
+
+  it("parses optional handoff feature, archive force, undeliveredCount, and forwarding receipts", () => {
+    expect(
+      ServerInfoStatusPayloadSchema.parse({
+        status: "server_info",
+        serverId: "srv_1",
+        features: { agentHandoffBind: true },
+      }).features?.agentHandoffBind,
+    ).toBe(true);
+
+    expect(
+      ArchiveAgentRequestMessageSchema.parse({
+        type: "archive_agent_request",
+        agentId: "pred-1",
+        force: true,
+        requestId: "req-3",
+      }).force,
+    ).toBe(true);
+
+    expect(
+      RpcErrorMessageSchema.parse({
+        type: "rpc_error",
+        payload: {
+          requestId: "req-3",
+          requestType: "archive_agent_request",
+          code: "AGENT_QUEUE_NONEMPTY",
+          error: "2 undelivered",
+          undeliveredCount: 2,
+        },
+      }).payload.undeliveredCount,
+    ).toBe(2);
+
+    const sendRes = SendAgentMessageResponseMessageSchema.parse({
+      type: "send_agent_message_response",
+      payload: {
+        requestId: "req-4",
+        agentId: "pred-1",
+        accepted: true,
+        deliveryStatus: "queued",
+        resolvedAgentId: "succ-1",
+        forwardedFromAgentId: "pred-1",
+        hopCount: 1,
+        error: null,
+      },
+    });
+    expect(sendRes.payload.resolvedAgentId).toBe("succ-1");
+    expect(sendRes.payload.forwardedFromAgentId).toBe("pred-1");
+    expect(sendRes.payload.hopCount).toBe(1);
   });
 });

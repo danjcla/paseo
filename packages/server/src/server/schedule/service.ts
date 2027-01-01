@@ -1,4 +1,8 @@
-import { formatSystemNotificationPrompt } from "../agent/agent-messages/index.js";
+import {
+  AgentHandoffScopeError,
+  formatSystemNotificationPrompt,
+  type HandoffTargetResolution,
+} from "../agent/agent-messages/index.js";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -309,8 +313,13 @@ export interface ScheduleServiceOptions {
     input: ScheduleWorkspaceCreateInput,
   ) => Promise<CreatePaseoWorktreeWorkflowResult>;
   archiveWorkspace: (workspaceId: string) => Promise<void>;
+  resolveHandoffTarget?: (agentId: string) => Promise<HandoffTargetResolution>;
   now?: () => Date;
-  runner?: (schedule: StoredSchedule, runId: string) => Promise<ScheduleExecutionResult>;
+  runner?: (
+    schedule: StoredSchedule,
+    runId: string,
+    pinnedAgentId?: string,
+  ) => Promise<ScheduleExecutionResult>;
 }
 
 function createDispatchReadiness() {
@@ -334,13 +343,19 @@ export class ScheduleService {
     input: ScheduleWorkspaceCreateInput,
   ) => Promise<CreatePaseoWorktreeWorkflowResult>;
   private readonly archiveWorkspace: (workspaceId: string) => Promise<void>;
+  private readonly resolveHandoffTarget:
+    | ((agentId: string) => Promise<HandoffTargetResolution>)
+    | undefined;
   private readonly now: () => Date;
   private readonly runner: (
     schedule: StoredSchedule,
     runId: string,
+    pinnedAgentId?: string,
   ) => Promise<ScheduleExecutionResult>;
   private readonly runningScheduleIds = new Set<string>();
+  private readonly runExecutionAgentIds = new Map<string, string>();
   private readonly heartbeatStops = new Map<string, () => Promise<void>>();
+  private readonly heartbeatOwners = new Map<string, string>();
   private readonly liveHeartbeatListeners = new Set<() => void>();
   private recovering = false;
   private recovery: Promise<void> | null = null;
@@ -361,8 +376,11 @@ export class ScheduleService {
     this.createDirectoryWorkspace = options.createDirectoryWorkspace;
     this.createPaseoWorktreeWorkspace = options.createPaseoWorktreeWorkspace;
     this.archiveWorkspace = options.archiveWorkspace;
+    this.resolveHandoffTarget = options.resolveHandoffTarget;
     this.now = options.now ?? (() => new Date());
-    this.runner = options.runner ?? ((schedule, runId) => this.executeSchedule(schedule, runId));
+    this.runner =
+      options.runner ??
+      ((schedule, runId, pinnedAgentId) => this.executeSchedule(schedule, runId, pinnedAgentId));
   }
 
   recover(): Promise<void> {
@@ -386,6 +404,10 @@ export class ScheduleService {
       this.recovering = false;
     }
     for (const schedule of await this.store.list()) {
+      if (schedule.target.type === "agent") {
+        const resolvedId = await this.resolveAgentTarget(schedule.target.agentId);
+        this.heartbeatOwners.set(schedule.id, resolvedId);
+      }
       this.syncHeartbeat(schedule, "write");
     }
   }
@@ -511,8 +533,43 @@ export class ScheduleService {
     };
   }
 
+  private async resolveAgentTarget(agentId: string): Promise<string> {
+    if (!this.resolveHandoffTarget) return agentId;
+    try {
+      return (await this.resolveHandoffTarget(agentId)).resolvedAgentId;
+    } catch {
+      return agentId;
+    }
+  }
+
+  private async refreshHeartbeatTarget(schedule: StoredSchedule): Promise<void> {
+    if (schedule.target.type !== "agent" || schedule.status !== "active") return;
+    const resolvedId = await this.resolveAgentTarget(schedule.target.agentId);
+    const current = await this.store.get(schedule.id);
+    if (!current || current.target.type !== "agent" || current.status !== "active") return;
+    if (this.heartbeatOwners.get(schedule.id) !== resolvedId) {
+      this.syncHeartbeat(current, "write", resolvedId);
+    }
+  }
+
+  async onHandoffBound(predecessorAgentId: string, successorAgentId: string): Promise<void> {
+    const schedules = await this.store.list();
+    for (const schedule of schedules) {
+      if (schedule.target.type !== "agent" || schedule.status !== "active") continue;
+      const previousOwner = this.heartbeatOwners.get(schedule.id) ?? schedule.target.agentId;
+      if (schedule.target.agentId !== predecessorAgentId && previousOwner !== predecessorAgentId) {
+        continue;
+      }
+      const resolvedId = await this.resolveAgentTarget(schedule.target.agentId);
+      this.syncHeartbeat(schedule, "write", resolvedId || successorAgentId);
+    }
+  }
+
   private handleStoreChange(schedule: StoredSchedule, change: "write" | "delete"): void {
     this.syncHeartbeat(schedule, change);
+    if (change === "write" && schedule.target.type === "agent" && this.resolveHandoffTarget) {
+      void this.refreshHeartbeatTarget(schedule);
+    }
     if (schedule.target.type !== "agent") return;
     for (const listener of Array.from(this.liveHeartbeatListeners)) {
       listener();
@@ -618,20 +675,46 @@ export class ScheduleService {
     await this.store.delete(id);
   }
 
-  private syncHeartbeat(schedule: StoredSchedule, change: "write" | "delete"): void {
+  private syncHeartbeat(
+    schedule: StoredSchedule,
+    change: "write" | "delete",
+    resolvedOwnerOverride?: string,
+  ): void {
     if (schedule.target.type !== "agent") {
       return;
     }
-    const { agentId } = schedule.target;
+    const persistedAgentId = schedule.target.agentId;
+    const previousOwner = this.heartbeatOwners.get(schedule.id);
+    const agentId = resolvedOwnerOverride ?? previousOwner ?? persistedAgentId;
     const { id, name, createdAt } = schedule;
     if (change === "delete" || schedule.status !== "active") {
       this.heartbeatStops.delete(id);
-      this.agentManager.removeDaemonBackgroundWork({ agentId, namespace: "heartbeat", id });
+      this.heartbeatOwners.delete(id);
+      if (previousOwner && previousOwner !== persistedAgentId) {
+        this.agentManager.removeDaemonBackgroundWork({
+          agentId: previousOwner,
+          namespace: "heartbeat",
+          id,
+        });
+      }
+      this.agentManager.removeDaemonBackgroundWork({
+        agentId: persistedAgentId,
+        namespace: "heartbeat",
+        id,
+      });
       return;
     }
     if (this.recovering) {
       return;
     }
+    if (previousOwner && previousOwner !== agentId) {
+      this.agentManager.removeDaemonBackgroundWork({
+        agentId: previousOwner,
+        namespace: "heartbeat",
+        id,
+      });
+    }
+    this.heartbeatOwners.set(id, agentId);
     let stop = this.heartbeatStops.get(id);
     if (!stop) {
       const stopHeartbeat = () =>
@@ -640,7 +723,7 @@ export class ScheduleService {
           if (
             current?.status !== "active" ||
             current.target.type !== "agent" ||
-            current.target.agentId !== agentId ||
+            current.target.agentId !== persistedAgentId ||
             this.heartbeatStops.get(id) !== stopHeartbeat
           ) {
             throw new ScheduleStateConflictError("Background work is no longer available to stop");
@@ -664,14 +747,40 @@ export class ScheduleService {
   async completeForAgent(agentId: string): Promise<number> {
     const now = this.now();
     const schedules = await this.store.list();
-    const matches = schedules.filter(
-      (schedule) =>
-        schedule.target.type === "agent" &&
-        schedule.target.agentId === agentId &&
-        schedule.status !== "completed",
+    const candidates = schedules.filter(
+      (schedule) => schedule.target.type === "agent" && schedule.status !== "completed",
     );
+    const matches: StoredSchedule[] = [];
+    const reassigned: Array<{ schedule: StoredSchedule; targetAgentId: string }> = [];
+    for (const schedule of candidates) {
+      if (schedule.target.type !== "agent") continue;
+      const targetAgentId = await this.resolveAgentTarget(schedule.target.agentId);
+      const previousOwner = this.heartbeatOwners.get(schedule.id);
+      const involvesAgent =
+        schedule.target.agentId === agentId ||
+        targetAgentId === agentId ||
+        previousOwner === agentId;
+      if (!involvesAgent) continue;
+      if (targetAgentId !== agentId) {
+        const successorRecord = await this.agentStorage.get(targetAgentId);
+        if (successorRecord && !successorRecord.archivedAt) {
+          reassigned.push({ schedule, targetAgentId });
+          continue;
+        }
+      }
+      matches.push(schedule);
+    }
+    for (const { schedule, targetAgentId } of reassigned) {
+      this.syncHeartbeat(schedule, "write", targetAgentId);
+    }
     const results = await Promise.allSettled(
-      matches.map((schedule) => this.completeScheduleForAgent(schedule.id, agentId, now)),
+      matches.map((schedule) =>
+        this.completeScheduleForAgent(
+          schedule.id,
+          schedule.target.type === "agent" ? schedule.target.agentId : agentId,
+          now,
+        ),
+      ),
     );
     let completed = 0;
     for (const [index, result] of results.entries()) {
@@ -712,7 +821,7 @@ export class ScheduleService {
     return completed;
   }
 
-  async runOnce(id: string): Promise<StoredSchedule> {
+  async runOnce(id: string, options?: { pinnedAgentId?: string }): Promise<StoredSchedule> {
     const ready = this.dispatchReady;
     await ready?.promise;
     if (!this.tickTimer || this.dispatchReady !== ready) {
@@ -725,7 +834,10 @@ export class ScheduleService {
     if (this.runningScheduleIds.has(id)) {
       throw new ScheduleStateConflictError(`Schedule ${id} is already running`);
     }
-    await this.runSchedule(schedule, this.now(), { manual: true });
+    await this.runSchedule(schedule, this.now(), {
+      manual: true,
+      pinnedAgentId: options?.pinnedAgentId,
+    });
     return this.inspect(id);
   }
 
@@ -863,7 +975,8 @@ export class ScheduleService {
       if (schedule.target.type !== "agent" || schedule.status === "completed") {
         return schedule;
       }
-      const record = await this.agentStorage.get(schedule.target.agentId);
+      const targetAgentId = await this.resolveAgentTarget(schedule.target.agentId);
+      const record = await this.agentStorage.get(targetAgentId);
       if (record && !record.archivedAt) {
         return schedule;
       }
@@ -874,13 +987,20 @@ export class ScheduleService {
   private async runSchedule(
     schedule: StoredSchedule,
     now: Date,
-    options?: { manual?: boolean },
+    options?: { manual?: boolean; pinnedAgentId?: string },
   ): Promise<void> {
     const manual = options?.manual === true;
-    // Reserve before store I/O; persisted history cannot prove a run is still alive.
+    const pinnedAgentId = options?.pinnedAgentId;
+    // Reserve before any await; persisted history cannot prove a run is still alive.
     this.runningScheduleIds.add(schedule.id);
+    let runId: string | undefined;
     try {
-      let runId: string;
+      if (manual && pinnedAgentId !== undefined && schedule.target.type === "agent") {
+        const currentTarget = await this.resolveAgentTarget(schedule.target.agentId);
+        if (currentTarget !== pinnedAgentId) {
+          throw new AgentHandoffScopeError(currentTarget);
+        }
+      }
       let scheduleWithRun: StoredSchedule;
       if (manual) {
         runId = randomUUID();
@@ -904,7 +1024,7 @@ export class ScheduleService {
       }
 
       try {
-        const result = await this.runner(scheduleWithRun, runId);
+        const result = await this.runner(scheduleWithRun, runId, pinnedAgentId);
         await this.finishRun({
           scheduleId: schedule.id,
           runId,
@@ -916,18 +1036,32 @@ export class ScheduleService {
           manual,
         });
       } catch (error) {
+        const scopeError = error instanceof AgentHandoffScopeError;
+        let runError: string;
+        if (scopeError) {
+          runError = "Schedule target changed outside caller scope";
+        } else {
+          runError = error instanceof Error ? error.message : String(error);
+        }
+        const executionAgentId =
+          this.runExecutionAgentIds.get(runId) ??
+          (schedule.target.type === "agent" ? schedule.target.agentId : null);
         await this.finishRun({
           scheduleId: schedule.id,
           runId,
           status: "failed",
-          agentId: null,
+          agentId: executionAgentId,
           output: null,
-          error: error instanceof Error ? error.message : String(error),
+          error: runError,
           targetGone: error instanceof ScheduleTargetGoneError,
           manual,
         });
+        if (scopeError) {
+          throw error;
+        }
       }
     } finally {
+      if (runId !== undefined) this.runExecutionAgentIds.delete(runId);
       this.runningScheduleIds.delete(schedule.id);
     }
   }
@@ -1078,57 +1212,72 @@ export class ScheduleService {
     requireSchedule(updatedSchedule, params.scheduleId);
   }
 
+  private async executeAgentSchedule(
+    schedule: StoredSchedule,
+    targetAgentIdInput: string,
+    runId: string,
+    pinnedAgentId?: string,
+  ): Promise<ScheduleExecutionResult> {
+    const wrappedPrompt = formatSystemNotificationPrompt(buildScheduleFireBody(schedule, runId));
+    const targetAgentId = await this.resolveAgentTarget(targetAgentIdInput);
+    this.runExecutionAgentIds.set(runId, targetAgentId);
+    if (pinnedAgentId !== undefined && targetAgentId !== pinnedAgentId) {
+      throw new AgentHandoffScopeError(targetAgentId);
+    }
+    const record = await this.agentStorage.get(targetAgentId);
+    if (!record) {
+      throw new ScheduleTargetGoneError(`Agent ${targetAgentId} no longer exists`);
+    }
+    if (record.archivedAt) {
+      throw new ScheduleTargetGoneError(`Agent ${targetAgentId} is archived`);
+    }
+
+    const caller = defaultScheduleCaller(schedule.id);
+    const agent = await ensureAgentLoaded(targetAgentId, {
+      agentManager: this.agentManager,
+      agentStorage: this.agentStorage,
+      caller,
+      logger: this.logger,
+    });
+    if (this.agentManager.hasInFlightRun(agent.id)) {
+      throw new Error(`Agent ${agent.id} already has an active run`);
+    }
+    const result = await startAgentRun(this.agentManager, agent.id, wrappedPrompt, this.logger, {
+      replaceRunning: true,
+      activeTurnBehavior: "steer",
+      caller,
+    });
+    void takeOverOnceAccepted({
+      prompt: wrappedPrompt,
+      result,
+      takeOver: () => this.agentManager.supersedePendingResume(agent.id),
+    });
+    const waitResult = await this.agentManager.waitForAgentEvent(agent.id, {
+      waitForActive: true,
+    });
+    if (waitResult.permission) {
+      throw new Error(`Scheduled agent ${agent.id} is waiting for permission`);
+    }
+    if (waitResult.status === "error") {
+      throw new Error(waitResult.lastMessage ?? `Scheduled agent ${agent.id} failed`);
+    }
+    return {
+      agentId: agent.id,
+      output: buildRunOutput({
+        output: null,
+        timelineText: "",
+        finalText: waitResult.lastMessage ?? "",
+      }),
+    };
+  }
+
   private async executeSchedule(
     schedule: StoredSchedule,
     runId: string,
+    pinnedAgentId?: string,
   ): Promise<ScheduleExecutionResult> {
     if (schedule.target.type === "agent") {
-      const wrappedPrompt = formatSystemNotificationPrompt(buildScheduleFireBody(schedule, runId));
-      const record = await this.agentStorage.get(schedule.target.agentId);
-      if (!record) {
-        throw new ScheduleTargetGoneError(`Agent ${schedule.target.agentId} no longer exists`);
-      }
-      if (record.archivedAt) {
-        throw new ScheduleTargetGoneError(`Agent ${schedule.target.agentId} is archived`);
-      }
-
-      const caller = defaultScheduleCaller(schedule.id);
-      const agent = await ensureAgentLoaded(schedule.target.agentId, {
-        agentManager: this.agentManager,
-        agentStorage: this.agentStorage,
-        caller,
-        logger: this.logger,
-      });
-      if (this.agentManager.hasInFlightRun(agent.id)) {
-        throw new Error(`Agent ${agent.id} already has an active run`);
-      }
-      const result = await startAgentRun(this.agentManager, agent.id, wrappedPrompt, this.logger, {
-        replaceRunning: true,
-        activeTurnBehavior: "steer",
-        caller,
-      });
-      void takeOverOnceAccepted({
-        prompt: wrappedPrompt,
-        result,
-        takeOver: () => this.agentManager.supersedePendingResume(agent.id),
-      });
-      const waitResult = await this.agentManager.waitForAgentEvent(agent.id, {
-        waitForActive: true,
-      });
-      if (waitResult.permission) {
-        throw new Error(`Scheduled agent ${agent.id} is waiting for permission`);
-      }
-      if (waitResult.status === "error") {
-        throw new Error(waitResult.lastMessage ?? `Scheduled agent ${agent.id} failed`);
-      }
-      return {
-        agentId: agent.id,
-        output: buildRunOutput({
-          output: null,
-          timelineText: "",
-          finalText: waitResult.lastMessage ?? "",
-        }),
-      };
+      return this.executeAgentSchedule(schedule, schedule.target.agentId, runId, pinnedAgentId);
     }
 
     const config = schedule.target.type === "new-agent" ? schedule.target.config : null;
@@ -1168,6 +1317,7 @@ export class ScheduleService {
       });
       const agent = created.snapshot;
       agentId = agent.id;
+      this.runExecutionAgentIds.set(runId, agentId);
       await this.recordRunWorkspace({
         scheduleId: schedule.id,
         runId,

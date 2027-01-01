@@ -1,4 +1,5 @@
 import type pino from "pino";
+import { AgentHandoffScopeError } from "../../agent/agent-messages/index.js";
 import type { SessionInboundMessage, SessionOutboundMessage } from "../../messages.js";
 import type { ScheduleService } from "../../schedule/service.js";
 import { toScheduleSummary } from "../../schedule/store.js";
@@ -6,6 +7,13 @@ import { toScheduleScopeTarget, type ScheduleScopeTarget } from "../session-scop
 
 export interface ScheduleSessionHost {
   emit(msg: SessionOutboundMessage): void;
+  authorizeManualRunTarget?(
+    scheduleId: string,
+  ): Promise<{ ok: true; pinnedAgentId?: string } | { ok: false; reason: string }>;
+  emitAccessDenied?(
+    request: { requestId: string; requestType: "schedule/run-once" },
+    reason: string,
+  ): void;
 }
 
 export interface ScheduleSessionOptions {
@@ -216,7 +224,22 @@ export class ScheduleSession {
     request: Extract<SessionInboundMessage, { type: "schedule/run-once" }>,
   ): Promise<void> {
     try {
-      const schedule = await this.scheduleService.runOnce(request.scheduleId);
+      let pinnedAgentId: string | undefined;
+      if (this.host.authorizeManualRunTarget) {
+        const auth = await this.host.authorizeManualRunTarget(request.scheduleId);
+        if (!auth.ok) {
+          this.host.emitAccessDenied?.(
+            { requestId: request.requestId, requestType: "schedule/run-once" },
+            auth.reason,
+          );
+          return;
+        }
+        pinnedAgentId = auth.pinnedAgentId;
+      }
+      const schedule = await this.scheduleService.runOnce(
+        request.scheduleId,
+        pinnedAgentId !== undefined ? { pinnedAgentId } : undefined,
+      );
       await this.emitMutationResponse({
         type: "schedule/run-once/response",
         payload: {
@@ -226,6 +249,13 @@ export class ScheduleSession {
         },
       });
     } catch (error) {
+      if (error instanceof AgentHandoffScopeError) {
+        this.host.emitAccessDenied?.(
+          { requestId: request.requestId, requestType: "schedule/run-once" },
+          "Redirected schedule target is outside this session's scope",
+        );
+        return;
+      }
       this.emitScheduleRpcError(request, error);
     }
   }

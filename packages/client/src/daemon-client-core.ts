@@ -901,6 +901,9 @@ export interface AgentMessageReceipt {
   activeTurnBehavior?: AgentActiveTurnBehavior;
   guidance?: string;
   messageId?: string;
+  resolvedAgentId?: string;
+  forwardedFromAgentId?: string;
+  hopCount?: number;
 }
 
 /** The provider and settings a chat moves to. */
@@ -1638,6 +1641,7 @@ export class DaemonRpcError extends Error {
   readonly requestId: string;
   readonly requestType?: string;
   readonly code?: string;
+  readonly undeliveredCount?: number;
   readonly serverId?: string;
   readonly userMessage: string;
 
@@ -1646,6 +1650,7 @@ export class DaemonRpcError extends Error {
     error: string;
     requestType?: string;
     code?: string;
+    undeliveredCount?: number;
     serverId?: string;
   }) {
     super(params.error);
@@ -1653,6 +1658,7 @@ export class DaemonRpcError extends Error {
     this.requestId = params.requestId;
     this.requestType = params.requestType;
     this.code = params.code;
+    this.undeliveredCount = params.undeliveredCount;
     this.serverId = params.serverId;
     this.userMessage = params.error;
     // `message` is what people read. Logs print the stack, so it says which request failed.
@@ -3278,6 +3284,7 @@ export class DaemonClientCore {
               error: msg.payload.error,
               requestType: msg.payload.requestType,
               code: msg.payload.code,
+              undeliveredCount: msg.payload.undeliveredCount,
             }),
           };
         }
@@ -4773,11 +4780,15 @@ export class DaemonClientCore {
     });
   }
 
-  async archiveAgent(agentId: string): Promise<{ archivedAt: string }> {
+  async archiveAgent(
+    agentId: string,
+    options?: { force?: boolean },
+  ): Promise<{ archivedAt: string }> {
     const requestId = this.createRequestId();
     const message = this.codec.parseInbound({
       type: "archive_agent_request",
       agentId,
+      ...(options?.force === true ? { force: true } : {}),
       requestId,
     });
     const result = await this.sendRequest({
@@ -4795,6 +4806,35 @@ export class DaemonClientCore {
       },
     });
     return { archivedAt: result.archivedAt };
+  }
+
+  async bindAgentHandoff(
+    input: {
+      predecessorAgentId: string;
+      successorAgentId: string;
+      handoffId: string;
+      epoch?: number | null;
+    },
+    options: { requestId?: string; timeout?: number } = {},
+  ): Promise<CorrelatedResponsePayload<"agent.handoff.bind.response">> {
+    // COMPAT(agentHandoffBind): added in Fork 16 Milestone 1, remove gate once daemon floor includes handoff bind.
+    if (this.hostFeatures()?.agentHandoffBind !== true) {
+      throw new HostFeatureUnsupportedError(
+        "agentHandoffBind",
+        "Update the host to bind a handoff successor.",
+      );
+    }
+    return this.sendNamespacedCorrelatedSessionRequest<"agent.handoff.bind.response">({
+      requestId: options.requestId,
+      timeout: options.timeout,
+      message: {
+        type: "agent.handoff.bind.request",
+        predecessorAgentId: input.predecessorAgentId,
+        successorAgentId: input.successorAgentId,
+        handoffId: input.handoffId,
+        ...(input.epoch !== undefined ? { epoch: input.epoch } : {}),
+      },
+    });
   }
 
   async unarchiveAgent(
@@ -5946,6 +5986,11 @@ export class DaemonClientCore {
       ...(payload.activeTurnBehavior ? { activeTurnBehavior: payload.activeTurnBehavior } : {}),
       ...(payload.guidance ? { guidance: payload.guidance } : {}),
       ...(payload.messageId ? { messageId: payload.messageId } : {}),
+      ...(payload.resolvedAgentId ? { resolvedAgentId: payload.resolvedAgentId } : {}),
+      ...(payload.forwardedFromAgentId
+        ? { forwardedFromAgentId: payload.forwardedFromAgentId }
+        : {}),
+      ...(payload.hopCount !== undefined ? { hopCount: payload.hopCount } : {}),
     };
   }
 
