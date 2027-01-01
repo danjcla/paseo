@@ -3655,6 +3655,39 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
+  private evictSupersededSessionSockets(
+    existing: ReconnectableSessionConnection,
+    ws: WebSocketLike,
+    transport: WebSocketConnectionIdentity["transport"] | undefined,
+  ): void {
+    for (const socket of existing.sockets) {
+      this.hostLinks.get(socket)?.close("permission_denied");
+      this.hostLinks.delete(socket);
+      if (socket === ws) {
+        continue;
+      }
+      const socketTransport = this.socketIdentities.get(socket)?.transport;
+      const shouldEvict =
+        socket.readyState !== 1 || (transport !== undefined && socketTransport === transport);
+      if (!shouldEvict) {
+        continue;
+      }
+      this.sessions.delete(socket);
+      existing.sockets.delete(socket);
+      existing.session.clearAgentTimelineSubscription(socket);
+      this.frameSockets.get(socket)?.close();
+      this.closePhysicalSocket({
+        ws: socket,
+        logMessage: "Evicting stale or superseded socket on session resume",
+        logFields: {
+          reason: socket.readyState !== 1 ? "stale_socket" : "same_transport_reconnect",
+          sessionId: existing.session.getSessionId(),
+        },
+      });
+      this.socketIdentities.delete(socket);
+    }
+  }
+
   private resumeSession(params: {
     ws: WebSocketLike;
     message: WSHelloMessage;
@@ -3667,10 +3700,7 @@ export class VoiceAssistantWebSocketServer {
       clearTimeout(existing.externalDisconnectCleanupTimeout);
       existing.externalDisconnectCleanupTimeout = null;
     }
-    for (const socket of existing.sockets) {
-      this.hostLinks.get(socket)?.close("permission_denied");
-      this.hostLinks.delete(socket);
-    }
+    this.evictSupersededSessionSockets(existing, ws, pending.identity.transport);
     this.syncResumedConnectionIdentity({ ws, existing, message, pending });
     const newAppVersion = message.appVersion ?? null;
     if (newAppVersion && newAppVersion !== existing.appVersion) {

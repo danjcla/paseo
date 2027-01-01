@@ -1212,6 +1212,88 @@ describe("relay external socket reconnect behavior", () => {
     await server.close();
   });
 
+  test("evicts a half-open prior socket on same-transport session resume", async () => {
+    const server = createServer();
+    const clientId = "cid-same-transport-evict";
+
+    const socket1 = new MockSocket();
+    await attachDirectAndHello({
+      server,
+      socket: socket1,
+      clientId,
+    });
+    expect(sessionMock.instances).toHaveLength(1);
+    const session = sessionMock.instances[0];
+
+    const socket2 = new MockSocket();
+    await attachDirectAndHello({
+      server,
+      socket: socket2,
+      clientId,
+    });
+    expect(sessionMock.instances).toHaveLength(1);
+    expect(socket1.readyState).toBe(3);
+
+    const socket1SentBefore = socket1.sent.length;
+    const socket2SentBefore = socket2.sent.length;
+    const { onMessage } = session.args;
+    expect(onMessage).toBeTypeOf("function");
+    if (typeof onMessage === "function") {
+      onMessage({
+        type: "status",
+        payload: { status: "ok" },
+      });
+    }
+
+    expect(socket1.sent.length).toBe(socket1SentBefore);
+    expect(socket2.sent.length).toBeGreaterThan(socket2SentBefore);
+
+    socket1.emit("close", 1006, "");
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(session.cleanup).not.toHaveBeenCalled();
+
+    await server.close();
+  });
+
+  test("evicts a closed prior socket on cross-transport session resume without close event", async () => {
+    const server = createServer();
+    const clientId = "cid-cross-transport-stale-evict";
+
+    const socket1 = new MockSocket();
+    await attachDirectAndHello({
+      server,
+      socket: socket1,
+      clientId,
+    });
+    expect(sessionMock.instances).toHaveLength(1);
+    const session = sessionMock.instances[0];
+
+    socket1.readyState = 3;
+    const relaySocket = new MockSocket();
+    await attachRelayAndHello({
+      server,
+      socket: relaySocket,
+      clientId,
+    });
+    expect(sessionMock.instances).toHaveLength(1);
+
+    const socket1SentBefore = socket1.sent.length;
+    const relaySentBefore = relaySocket.sent.length;
+    const { onMessage } = session.args;
+    expect(onMessage).toBeTypeOf("function");
+    if (typeof onMessage === "function") {
+      onMessage({
+        type: "status",
+        payload: { status: "ok" },
+      });
+    }
+
+    expect(socket1.sent.length).toBe(socket1SentBefore);
+    expect(relaySocket.sent.length).toBeGreaterThan(relaySentBefore);
+
+    await server.close();
+  });
+
   test("cleans up relay session when reconnect grace expires", async () => {
     const server = createServer();
     const clientId = "cid-relay-grace-expire";
