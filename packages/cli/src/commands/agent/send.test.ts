@@ -69,6 +69,27 @@ describe("buildNoWaitResult", () => {
       message: "Message sent, not waiting for completion",
     });
   });
+
+  it("preserves forwarding receipt metadata when redirected across a handoff link", () => {
+    expect(
+      buildNoWaitResult(agentId, {
+        deliveryStatus: "queued",
+        activeTurnBehavior: "queue",
+        resolvedAgentId: "22222222-2222-4222-8222-222222222222",
+        forwardedFromAgentId: agentId,
+        hopCount: 1,
+        guidance: "Queued on successor.",
+      }),
+    ).toEqual({
+      agentId,
+      status: "queued",
+      activeTurnBehavior: "queue",
+      resolvedAgentId: "22222222-2222-4222-8222-222222222222",
+      forwardedFromAgentId: agentId,
+      hopCount: 1,
+      message: "Queued on successor.",
+    });
+  });
 });
 
 describe("runSendCommand soft-steer options", () => {

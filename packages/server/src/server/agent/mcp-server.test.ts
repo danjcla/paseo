@@ -10793,3 +10793,168 @@ describe("agent tool shortId prefix resolution (#8556)", () => {
     }
   });
 });
+
+describe("same-host handoff forwarding and archive queue guard MCP tools", () => {
+  const logger = createTestLogger();
+  const existingCwd = process.cwd();
+
+  it("forwards send_agent_prompt to the bound successor and returns forwarding metadata", async () => {
+    const { createTempDir } = await import("../../test-utils/temp-dir.js");
+    const workdir = await createTempDir("mcp-handoff-forward-");
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const predClient = new HeldTurnAgentClient("codex", true);
+    const succClient = new HeldTurnAgentClient("codex", true);
+    const manager = new AgentManager({
+      clients: { codex: succClient },
+      registry: storage,
+      logger,
+    });
+    const callerId = "11111111-1111-4111-8111-000000000010";
+    const predId = "22222222-2222-4222-8222-000000000020";
+    const succId = "33333333-3333-4333-8333-000000000030";
+    let mcp: Client | undefined;
+    try {
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, callerId, {
+        workspaceId: "wks_handoff",
+      });
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, predId, {
+        workspaceId: "wks_handoff",
+      });
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, succId, {
+        workspaceId: "wks_handoff",
+      });
+      const server = await createAgentMcpServer({
+        agentManager: manager,
+        agentStorage: storage,
+        callerAgentId: callerId,
+        providerSnapshotManager: createOpenCodeManager().manager,
+        logger,
+      });
+      mcp = await connectInMemoryMcpClient(server);
+      const delivery = serverDeliveries.get(server)!;
+      const bindResult = await delivery.bindHandoff({
+        predecessorAgentId: predId,
+        successorAgentId: succId,
+        handoffId: "hoff-mcp-1",
+        epoch: 1,
+      });
+      expect(bindResult.ok).toBe(true);
+
+      const sent = await mcp.callTool({
+        name: "send_agent_prompt",
+        arguments: { agentId: predId, prompt: "FORWARDED_VIA_MCP" },
+      });
+      expect(sent.isError).not.toBe(true);
+      expect(sent.structuredContent).toMatchObject({
+        success: true,
+        resolvedAgentId: succId,
+        forwardedFromAgentId: predId,
+        hopCount: 1,
+      });
+      await delivery.waitForDispatch(succId, new AbortController().signal);
+      const allPrompts = succClient.sessions.flatMap((session) => session.prompts);
+      expect(allPrompts.some((prompt) => prompt.includes("FORWARDED_VIA_MCP"))).toBe(true);
+      expect(predClient.sessions).toHaveLength(0);
+    } finally {
+      await mcp?.close();
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+
+  it("refuses archive_agent with AGENT_QUEUE_NONEMPTY until force is true", async () => {
+    const { createTempDir } = await import("../../test-utils/temp-dir.js");
+    const workdir = await createTempDir("mcp-archive-guard-");
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const client = new HeldTurnAgentClient("codex", true);
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger,
+    });
+    const targetId = "44444444-4444-4444-8444-000000000040";
+    const timers = new Set<() => void>();
+    let server: Awaited<ReturnType<typeof createAgentMcpServer>> | undefined;
+    let delivery: AgentMessageDelivery | undefined;
+    try {
+      await manager.createAgent({ provider: "codex", cwd: existingCwd }, targetId, {
+        workspaceId: "wks_guard",
+      });
+      server = await createAgentMcpServer(
+        {
+          agentManager: manager,
+          agentStorage: storage,
+          providerSnapshotManager: createOpenCodeManager().manager,
+          logger,
+        },
+        undefined,
+        (_delay, callback) => {
+          timers.add(callback);
+          return () => {
+            timers.delete(callback);
+          };
+        },
+      );
+      delivery = serverDeliveries.get(server)!;
+      manager.setArchivedQueueBoundary({
+        pendingIds: (agentId) => delivery!.pendingMessageIds(agentId),
+        pendingSources: (agentId) => delivery!.pendingMessageSources(agentId),
+        checkArchiveAllowed: async (agentId) => {
+          const guard = await delivery!.getArchiveQueueGuard(agentId);
+          return !guard.boundSuccessorId && guard.undeliveredCount > 0
+            ? { allowed: false, undeliveredCount: guard.undeliveredCount }
+            : { allowed: true };
+        },
+        migrateBoundPending: async (agentId) => {
+          await delivery!.migrateQueuedForBoundPredecessor(agentId);
+        },
+        clearArchived: async (agentId, options) => {
+          try {
+            await delivery!.clearRecipient(agentId, "archived", options);
+            return { cleared: true, unclearedIds: [] };
+          } catch {
+            return { cleared: false, unclearedIds: delivery!.unclearedMessageIds(agentId) };
+          }
+        },
+      });
+
+      const sendTool = registeredTool(server, "send_agent_prompt");
+      await invokeToolWithParsedInput(sendTool, {
+        agentId: targetId,
+        prompt: "HOLD_BUSY",
+      });
+      await vi.waitFor(() => expect(manager.getAgent(targetId)?.lifecycle).toBe("running"));
+
+      await invokeToolWithParsedInput(
+        sendTool,
+        {
+          agentId: targetId,
+          prompt: "KEEP_QUEUED",
+          activeTurnBehavior: "queue",
+        },
+        false,
+      );
+      expect(delivery.pendingMessageIds(targetId)).toHaveLength(1);
+
+      const refused = await registeredTool(server, "archive_agent").handler({
+        agentId: targetId,
+      });
+      expect(refused.isError).toBe(true);
+      expect(refused.structuredContent).toMatchObject({
+        code: "AGENT_QUEUE_NONEMPTY",
+        undeliveredCount: 1,
+      });
+      expect((await storage.get(targetId))?.archivedAt).toBeFalsy();
+
+      const forced = await registeredTool(server, "archive_agent").handler({
+        agentId: targetId,
+        force: true,
+      });
+      expect(forced.isError).not.toBe(true);
+      expect(forced.structuredContent).toEqual({ success: true });
+      expect((await storage.get(targetId))?.archivedAt).toBeTruthy();
+    } finally {
+      await delivery?.close();
+      await removeAgentStateDir(manager, storage, workdir);
+    }
+  });
+});

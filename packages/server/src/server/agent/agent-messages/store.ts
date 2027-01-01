@@ -12,6 +12,75 @@ import type { AgentPromptSource } from "./envelope.js";
 /** Maximum number of persisted queued/dispatching messages allowed per recipient. */
 export const MAX_AGENT_QUEUE_DEPTH = 100;
 
+/** Maximum number of same-host handoff hops allowed when redirecting ingress or binding links. */
+export const MAX_HANDOFF_HOPS = 16;
+
+export type HandoffBindErrorCode =
+  | "HANDOFF_CONFLICT"
+  | "HANDOFF_CYCLE"
+  | "AGENT_NOT_FOUND"
+  | "INVALID_HANDOFF";
+
+/** Refusal thrown when archiving an agent that still owns undelivered queue items and no bound successor. */
+export class AgentQueueNonEmptyError extends Error {
+  readonly code = "AGENT_QUEUE_NONEMPTY" as const;
+  readonly agentId: string;
+  readonly undeliveredCount: number;
+
+  constructor(agentId: string, undeliveredCount: number) {
+    super(
+      `Agent ${agentId} has ${undeliveredCount} undelivered queued message(s) and no bound successor`,
+    );
+    this.name = "AgentQueueNonEmptyError";
+    this.agentId = agentId;
+    this.undeliveredCount = undeliveredCount;
+  }
+}
+
+export interface HandoffLinkRecord {
+  predecessorAgentId: string;
+  successorAgentId: string;
+  handoffId: string;
+  epoch: number | null;
+  boundAt: string;
+}
+
+export interface HandoffTargetResolution {
+  requestedAgentId: string;
+  resolvedAgentId: string;
+  forwardedFromAgentId?: string;
+  hopCount: number;
+  chain: string[];
+}
+
+export interface BindHandoffStoreInput {
+  predecessorAgentId: string;
+  successorAgentId: string;
+  handoffId: string;
+  epoch: number | null;
+  boundAt: string;
+  successorArchived?: boolean;
+}
+
+export type BindHandoffStoreResult =
+  | {
+      ok: true;
+      predecessorAgentId: string;
+      successorAgentId: string;
+      targetAgentId: string;
+      handoffId: string;
+      epoch: number | null;
+      boundAt: string;
+      idempotent: boolean;
+      migratedRecords: PersistedQueuedMessage[];
+    }
+  | {
+      ok: false;
+      errorCode: HandoffBindErrorCode;
+      error: string;
+      alreadyBoundTo?: string;
+    };
+
 export type QueuedMessageState = "queued" | "dispatching";
 export type QueuedMessageUrgency = "steer" | "interrupt";
 
@@ -132,8 +201,18 @@ export type EnqueueStoreInput = Omit<
 };
 
 export type EnqueueStoreResult =
-  | { status: "inserted"; record: PersistedQueuedMessage }
-  | { status: "duplicate"; record: PersistedQueuedMessage }
+  | {
+      status: "inserted";
+      record: PersistedQueuedMessage;
+      forwardedFromAgentId?: string;
+      hopCount?: number;
+    }
+  | {
+      status: "duplicate";
+      record: PersistedQueuedMessage;
+      forwardedFromAgentId?: string;
+      hopCount?: number;
+    }
   | { status: "conflict" }
   | { status: "full"; limit: number };
 
@@ -182,4 +261,11 @@ export interface AgentMessageQueueStore {
   withdraw(recipientId: string, id: string): Promise<WithdrawStoreResult>;
   remove(recipientId: string, ids: readonly string[]): Promise<void>;
   clearRecipient(recipientId: string): Promise<PersistedQueuedMessage[]>;
+  bindHandoff(input: BindHandoffStoreInput): Promise<BindHandoffStoreResult>;
+  getHandoffLink(predecessorAgentId: string): Promise<HandoffLinkRecord | null>;
+  listHandoffLinks(): Promise<HandoffLinkRecord[]>;
+  resolveHandoffTarget(agentId: string): Promise<HandoffTargetResolution>;
+  migrateQueuedForBoundPredecessor(
+    predecessorAgentId: string,
+  ): Promise<{ targetAgentId: string; migratedRecords: PersistedQueuedMessage[] } | null>;
 }

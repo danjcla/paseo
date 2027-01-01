@@ -1884,6 +1884,7 @@ async function assemblePaseoDaemon({
     createDirectoryWorkspace: createScheduleLocalWorkspaceExternal,
     createPaseoWorktreeWorkspace: createSchedulePaseoWorktreeExternal,
     archiveWorkspace: archiveScheduleWorkspaceExternal,
+    resolveHandoffTarget: (agentId) => agentMessageQueueStore.resolveHandoffTarget(agentId),
   });
   // Only occurrences before recovery count as downtime. Later slots wait for plugin startup.
   await scheduleService.recover();
@@ -1910,6 +1911,17 @@ async function assemblePaseoDaemon({
   agentManager.setArchivedQueueBoundary({
     pendingIds: (agentId) => wsServer?.agentMessages.pendingMessageIds(agentId) ?? [],
     pendingSources: (agentId) => wsServer?.agentMessages.pendingMessageSources(agentId) ?? [],
+    checkArchiveAllowed: async (agentId) => {
+      if (!wsServer) return { allowed: true };
+      const guard = await wsServer.agentMessages.getArchiveQueueGuard(agentId);
+      if (!guard.boundSuccessorId && guard.undeliveredCount > 0) {
+        return { allowed: false, undeliveredCount: guard.undeliveredCount };
+      }
+      return { allowed: true };
+    },
+    migrateBoundPending: async (agentId) => {
+      await wsServer?.agentMessages.migrateQueuedForBoundPredecessor(agentId);
+    },
     clearArchived: async (agentId, options) => {
       if (!wsServer) return { cleared: false, unclearedIds: [] };
       try {

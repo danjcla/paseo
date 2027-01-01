@@ -1,3 +1,4 @@
+import { DaemonRpcError } from "@getpaseo/client";
 import { describe, expect, it } from "vitest";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import { archiveAgent, type AgentArchiveClient } from "./archive.js";
@@ -18,10 +19,11 @@ function makeAgent(
 }
 
 class FakeAgentClient implements AgentArchiveClient, AgentReloadClient, AgentDetachClient {
-  readonly archived: string[] = [];
+  readonly archived: Array<{ agentId: string; force?: boolean }> = [];
   readonly refreshed: string[] = [];
   readonly detached: string[] = [];
   readonly fetchAgentCalls: string[] = [];
+  archiveError: Error | null = null;
   fetchAgentsCallCount = 0;
   fetchAgentError: Error | null = null;
   ambiguousPrefix?: string;
@@ -48,8 +50,9 @@ class FakeAgentClient implements AgentArchiveClient, AgentReloadClient, AgentDet
     return found ? { agent: found } : null;
   }
 
-  async archiveAgent(agentId: string) {
-    this.archived.push(agentId);
+  async archiveAgent(agentId: string, options?: { force?: boolean }) {
+    if (this.archiveError) throw this.archiveError;
+    this.archived.push(options?.force ? { agentId, force: true } : { agentId });
     return { archivedAt: "2026-11-15T00:00:00.000Z" };
   }
 
@@ -83,7 +86,7 @@ describe("unlisted agent resolution", () => {
     });
     expect(client.fetchAgentsCallCount).toBe(0);
     expect(client.fetchAgentCalls).toEqual([unlistedId]);
-    expect(client.archived).toEqual([unlistedId]);
+    expect(client.archived).toEqual([{ agentId: unlistedId }]);
     expect(client.closed).toBe(true);
   });
 
@@ -178,7 +181,7 @@ describe("unlisted agent resolution", () => {
       makeAgent(unlistedId, { title: "AAAA" }),
     ]);
     await archiveAgent("AAAA", {}, async () => client);
-    expect(client.archived).toEqual([unlistedId]);
+    expect(client.archived).toEqual([{ agentId: unlistedId }]);
   });
 
   it("still resolves unique case-insensitive and partial titles via directory fallback", async () => {
@@ -188,6 +191,26 @@ describe("unlisted agent resolution", () => {
     const result = await archiveAgent("archive flow", {}, async () => client);
 
     expect(result.data.agentId).toBe(target.id);
-    expect(client.archived).toEqual([target.id]);
+    expect(client.archived).toEqual([{ agentId: target.id }]);
+  });
+
+  it("forwards force and preserves AGENT_QUEUE_NONEMPTY undeliveredCount", async () => {
+    const target = makeAgent(unlistedId, { title: "queued-agent" });
+    const refusedClient = new FakeAgentClient([target], [target]);
+    refusedClient.archiveError = new DaemonRpcError({
+      requestId: "req-1",
+      requestType: "archive_agent_request",
+      code: "AGENT_QUEUE_NONEMPTY",
+      undeliveredCount: 3,
+      error: "3 undelivered queued message(s)",
+    });
+    await expect(archiveAgent(unlistedId, {}, async () => refusedClient)).rejects.toMatchObject({
+      code: "AGENT_QUEUE_NONEMPTY",
+      undeliveredCount: 3,
+    });
+
+    const forcedClient = new FakeAgentClient([target], [target]);
+    await archiveAgent(unlistedId, { force: true }, async () => forcedClient);
+    expect(forcedClient.archived).toEqual([{ agentId: unlistedId, force: true }]);
   });
 });

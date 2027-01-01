@@ -25,13 +25,20 @@ export {
 } from "./delivery.js";
 export type { AgentMessageBehavior } from "./guidance.js";
 export {
+  AgentQueueNonEmptyError,
   MAX_AGENT_QUEUE_DEPTH,
+  MAX_HANDOFF_HOPS,
   toQueuedSender,
   toQueuedSenderFromIdentity,
   toUserMessageAuthor,
   type AgentMessageQueueStore,
+  type BindHandoffStoreInput,
+  type BindHandoffStoreResult,
   type EnqueueStoreInput,
   type EnqueueStoreResult,
+  type HandoffBindErrorCode,
+  type HandoffLinkRecord,
+  type HandoffTargetResolution,
   type PersistedQueuedMessage,
   type PromptCallerIdentity,
   type PromoteStoreResult,

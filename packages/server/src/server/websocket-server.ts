@@ -4194,6 +4194,8 @@ export class VoiceAssistantWebSocketServer {
       liveHeartbeats: true,
       // COMPAT(providerSubagentArchive): added in v0.23.0, remove gate after 2027-06-16.
       providerSubagentArchive: true,
+      // COMPAT(agentHandoffBind): added in Fork 16 Milestone 1, remove gate once daemon floor includes handoff bind.
+      agentHandoffBind: true,
       daemonAccounts: true,
     };
   }

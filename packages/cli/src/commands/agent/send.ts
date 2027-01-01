@@ -26,6 +26,12 @@ export interface AgentSendResult {
   disposition?: AgentMessageDisposition;
   /** What the host applied to an agent's message with a running turn. */
   activeTurnBehavior?: AgentActiveTurnBehavior;
+  /** Final resolved recipient when forwarded across a handoff link. */
+  resolvedAgentId?: string;
+  /** Original requested predecessor when forwarded across a handoff link. */
+  forwardedFromAgentId?: string;
+  /** Number of handoff hops traversed when forwarded. */
+  hopCount?: number;
   message: string;
 }
 
@@ -285,6 +291,9 @@ export function buildNoWaitResult(agentId: string, receipt: AgentMessageReceipt)
     status: receipt.deliveryStatus ?? "sent",
     ...(receipt.disposition ? { disposition: receipt.disposition } : {}),
     ...(receipt.activeTurnBehavior ? { activeTurnBehavior: receipt.activeTurnBehavior } : {}),
+    ...(receipt.resolvedAgentId ? { resolvedAgentId: receipt.resolvedAgentId } : {}),
+    ...(receipt.forwardedFromAgentId ? { forwardedFromAgentId: receipt.forwardedFromAgentId } : {}),
+    ...(receipt.hopCount !== undefined ? { hopCount: receipt.hopCount } : {}),
     message: sendReceiptMessage(receipt),
   };
 }
@@ -361,7 +370,7 @@ export async function runSendCommand(
       };
     }
 
-    const state = await client.waitForFinish(agentIdArg, 600000); // 10 minute timeout
+    const state = await client.waitForFinish(receipt.resolvedAgentId ?? agentIdArg, 600000); // 10 minute timeout
     await client.close();
 
     return {

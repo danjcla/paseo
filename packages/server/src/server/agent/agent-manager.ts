@@ -194,6 +194,7 @@ import {
   type RewindMode,
 } from "./rewind/rewind.js";
 import {
+  AgentQueueNonEmptyError,
   getNotificationOnlySourceAgentIds,
   parseAgentMessage,
   projectAgentMessages,
@@ -783,6 +784,12 @@ export interface ArchivedQueueBoundary {
   pendingIds(agentId: string): readonly string[];
   /** Sources of messages currently queued in memory for `agentId`, captured before clearing. */
   pendingSources?(agentId: string): ReadonlyArray<AgentPromptSource | null>;
+  /** Refuses archiving when undelivered queue items remain without a bound successor. */
+  checkArchiveAllowed?(
+    agentId: string,
+  ): Promise<{ allowed: true } | { allowed: false; undeliveredCount: number }>;
+  /** Migrates any leftover queued rows on a bound predecessor before clearing on archive. */
+  migrateBoundPending?(agentId: string): Promise<void>;
   /** Clears the recipient's durable queue on archive and reports whether storage succeeded. */
   clearArchived(
     agentId: string,
@@ -792,7 +799,11 @@ export interface ArchivedQueueBoundary {
 
 interface LifecycleMutationTail {
   settled: Promise<void>;
-  archive?: { requestedArchivedAt?: string; result: Promise<{ archivedAt: string }> };
+  archive?: {
+    requestedArchivedAt?: string;
+    force: boolean;
+    result: Promise<{ archivedAt: string }>;
+  };
 }
 
 export interface ProviderAvailability {
@@ -4786,40 +4797,65 @@ export class AgentManager {
 
   async archiveAgentForClient(
     agentId: string,
-    options?: { actorAgentId?: string; caller?: DaemonCaller },
+    options?: { actorAgentId?: string; caller?: DaemonCaller; force?: boolean },
   ): Promise<{ archivedAt: string }> {
-    return this.runAgentArchive(agentId, undefined, async () => {
-      const preClosure = this.capturePreClosureActiveState(agentId);
-      const releaseArchiveGuard = this.awaitedAgents?.beginAgentArchive?.(agentId);
-      try {
-        // First, so the resume cannot start while the steps below wait.
-        await this.stopPendingResume(agentId);
-        if (this.getAgent(agentId)) {
-          if (this.hasInFlightRun(agentId)) await this.cancelAgentRun(agentId);
-          await this.clearAgentAttentionUnlocked(agentId).catch(() => undefined);
+    const force = Boolean(options?.force);
+    return this.runAgentArchive(
+      agentId,
+      undefined,
+      async () => {
+        if (
+          !force &&
+          !this.agents.get(agentId)?.internal &&
+          this.archivedQueueBoundary?.checkArchiveAllowed
+        ) {
+          const stored = this.registry ? await this.registry.get(agentId) : null;
+          const alreadyArchived = Boolean(
+            stored?.archivedAt && !this.hasPendingSendRestore(agentId),
+          );
+          if (!alreadyArchived) {
+            const guard = await this.archivedQueueBoundary.checkArchiveAllowed(agentId);
+            if (!guard.allowed) {
+              throw new AgentQueueNonEmptyError(agentId, guard.undeliveredCount);
+            }
+          }
         }
-        return await this.archiveAgentUnlocked(agentId, undefined, {
-          ...options,
-          preClosure,
-        });
-      } finally {
-        releaseArchiveGuard?.();
-      }
-    });
+        const preClosure = this.capturePreClosureActiveState(agentId);
+        const releaseArchiveGuard = this.awaitedAgents?.beginAgentArchive?.(agentId);
+        try {
+          // First, so the resume cannot start while the steps below wait.
+          await this.stopPendingResume(agentId);
+          if (this.getAgent(agentId)) {
+            if (this.hasInFlightRun(agentId)) await this.cancelAgentRun(agentId);
+            await this.clearAgentAttentionUnlocked(agentId).catch(() => undefined);
+          }
+          return await this.archiveAgentUnlocked(agentId, undefined, {
+            ...options,
+            preClosure,
+          });
+        } finally {
+          releaseArchiveGuard?.();
+        }
+      },
+      force,
+    );
   }
 
   private async runAgentArchive(
     agentId: string,
     requestedArchivedAt: string | undefined,
     archive: () => Promise<{ archivedAt: string }>,
+    force = false,
   ): Promise<{ archivedAt: string }> {
     const current = this.lifecycleMutationTails.get(agentId)?.archive;
-    if (current && current.requestedArchivedAt === requestedArchivedAt) return current.result;
+    if (current && current.requestedArchivedAt === requestedArchivedAt && current.force === force) {
+      return current.result;
+    }
 
     // Only consecutive archives share a result. The timestamp is visible before
     // the child cascade finishes, so duplicates must also wait for that outcome.
     const { result, tail } = this.enqueueLifecycleMutation(agentId, archive);
-    tail.archive = { requestedArchivedAt, result };
+    tail.archive = { requestedArchivedAt, force, result };
     return result;
   }
 
@@ -5106,6 +5142,13 @@ export class AgentManager {
   private async fireAgentArchived(agentId: string, context?: AgentArchivedContext): Promise<void> {
     const boundary = this.archivedQueueBoundary;
     if (boundary) {
+      if (boundary.migrateBoundPending) {
+        try {
+          await boundary.migrateBoundPending(agentId);
+        } catch (error) {
+          this.logger.warn({ err: error, agentId }, "Could not migrate bound predecessor's queue");
+        }
+      }
       let cleared = false;
       let unclearedIds: readonly string[] = [];
       try {

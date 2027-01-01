@@ -1,4 +1,12 @@
-import type { AgentMessageQueueStore, PersistedQueuedMessage } from "../store.js";
+import {
+  MAX_HANDOFF_HOPS,
+  type AgentMessageQueueStore,
+  type BindHandoffStoreInput,
+  type BindHandoffStoreResult,
+  type HandoffLinkRecord,
+  type HandoffTargetResolution,
+  type PersistedQueuedMessage,
+} from "../store.js";
 import {
   assertValidRecipientId,
   clearHeldInQueue,
@@ -6,7 +14,6 @@ import {
   clearUrgencyInQueue,
   cloneQueuedMessage,
   createEmptyRecipientQueueState,
-  createKeyedSerializer,
   enqueueIntoQueue,
   markDispatchingInQueue,
   markHeldInQueue,
@@ -14,6 +21,7 @@ import {
   removeFromQueue,
   revertDispatchingInQueue,
   sortAllQueuedMessages,
+  validateBindHandoffInput,
   withdrawFromQueue,
   type RecipientQueueState,
   type TransitionOutcome,
@@ -22,14 +30,136 @@ import {
 /** Creates an in-memory `AgentMessageQueueStore` for fast deterministic unit tests. */
 export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
   const queues = new Map<string, RecipientQueueState>();
-  const serializer = createKeyedSerializer();
+  const links = new Map<string, HandoffLinkRecord>();
+  let opTail: Promise<void> = Promise.resolve();
+
+  async function runExclusive<T>(action: () => Promise<T>): Promise<T> {
+    const previous = opTail;
+    const result = previous.then(action);
+    const nextTail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    opTail = nextTail;
+    return await result;
+  }
+
+  function resolveHandoffTargetSync(startAgentId: string): HandoffTargetResolution {
+    const visited = new Set<string>([startAgentId]);
+    const chain: string[] = [startAgentId];
+    let current = startAgentId;
+    let hopCount = 0;
+    while (true) {
+      const link = links.get(current);
+      if (!link) {
+        return {
+          requestedAgentId: startAgentId,
+          resolvedAgentId: current,
+          ...(hopCount > 0 ? { forwardedFromAgentId: startAgentId } : {}),
+          hopCount,
+          chain,
+        };
+      }
+      hopCount += 1;
+      if (visited.has(link.successorAgentId) || hopCount > MAX_HANDOFF_HOPS) {
+        throw new Error("handoff_chain_cycle_or_depth_exceeded");
+      }
+      visited.add(link.successorAgentId);
+      chain.push(link.successorAgentId);
+      current = link.successorAgentId;
+    }
+  }
+
+  function computeIncomingHandoffDepthSync(startAgentId: string): number {
+    const queue: Array<{ id: string; depth: number }> = [{ id: startAgentId, depth: 0 }];
+    const seen = new Set<string>([startAgentId]);
+    let maxDepth = 0;
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const link of links.values()) {
+        if (link.successorAgentId !== current.id) continue;
+        const nextDepth = current.depth + 1;
+        if (nextDepth > MAX_HANDOFF_HOPS) return nextDepth;
+        if (nextDepth > maxDepth) maxDepth = nextDepth;
+        if (!seen.has(link.predecessorAgentId)) {
+          seen.add(link.predecessorAgentId);
+          queue.push({ id: link.predecessorAgentId, depth: nextDepth });
+        }
+      }
+    }
+    return maxDepth;
+  }
+
+  function hasMigrationFingerprintConflictSync(
+    predecessorAgentId: string,
+    targetAgentId: string,
+  ): boolean {
+    const predState = queues.get(predecessorAgentId);
+    if (!predState) return false;
+    const targetItems = queues.get(targetAgentId)?.items ?? [];
+    const targetById = new Map(targetItems.map((item) => [item.id, item]));
+    for (const item of predState.items) {
+      if (item.state !== "queued") continue;
+      const existing = targetById.get(item.id);
+      if (existing && existing.fingerprint !== item.fingerprint) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function migrateQueuedItemsSync(
+    predecessorAgentId: string,
+    targetAgentId: string,
+  ): PersistedQueuedMessage[] {
+    if (predecessorAgentId === targetAgentId) return [];
+    const predState = queues.get(predecessorAgentId);
+    if (!predState) return [];
+    const queued = predState.items.filter((item) => item.state === "queued");
+    if (queued.length === 0) return [];
+
+    const targetState = queues.get(targetAgentId) ?? createEmptyRecipientQueueState();
+    const targetItems = targetState.items.map(cloneQueuedMessage);
+    const targetById = new Map(targetItems.map((item) => [item.id, item]));
+    let nextSeq = targetState.nextSeq;
+    const migratedRecords: PersistedQueuedMessage[] = [];
+    const remainingPredItems: PersistedQueuedMessage[] = [];
+
+    for (const item of predState.items) {
+      if (item.state !== "queued") {
+        remainingPredItems.push(cloneQueuedMessage(item));
+        continue;
+      }
+      const existing = targetById.get(item.id);
+      if (existing) {
+        if (existing.fingerprint !== item.fingerprint) {
+          throw new Error("handoff_migration_fingerprint_conflict");
+        }
+        continue;
+      }
+      const moved: PersistedQueuedMessage = {
+        ...cloneQueuedMessage(item),
+        recipientId: targetAgentId,
+        seq: nextSeq,
+        held: false,
+      };
+      nextSeq += 1;
+      targetItems.push(moved);
+      targetById.set(moved.id, moved);
+      migratedRecords.push(cloneQueuedMessage(moved));
+    }
+
+    queues.set(predecessorAgentId, { nextSeq: predState.nextSeq, items: remainingPredItems });
+    queues.set(targetAgentId, { nextSeq, items: targetItems });
+    return migratedRecords;
+  }
 
   async function mutate<Result>(
     recipientId: string,
     transition: (current: RecipientQueueState) => TransitionOutcome<Result>,
   ): Promise<Result> {
     assertValidRecipientId(recipientId);
-    return serializer.run(recipientId, async () => {
+    return runExclusive(async () => {
       const current = queues.get(recipientId) ?? createEmptyRecipientQueueState();
       const outcome = transition(current);
       if (outcome.changed) {
@@ -39,25 +169,161 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     });
   }
 
-  return {
-    async listAll() {
-      await serializer.drainAll();
-      const all: PersistedQueuedMessage[] = [];
-      for (const state of queues.values()) {
-        for (const item of state.items) {
-          all.push(cloneQueuedMessage(item));
-        }
+  function bindHandoffSync(input: BindHandoffStoreInput): BindHandoffStoreResult {
+    const validationError = validateBindHandoffInput(input);
+    if (validationError) return validationError;
+    const { predecessorAgentId, successorAgentId, handoffId, epoch, boundAt, successorArchived } =
+      input;
+
+    const existing = links.get(predecessorAgentId);
+    if (existing) {
+      const sameBinding =
+        existing.successorAgentId === successorAgentId &&
+        existing.handoffId === handoffId &&
+        (epoch === null || existing.epoch === epoch);
+      if (!sameBinding) {
+        return {
+          ok: false,
+          errorCode: "HANDOFF_CONFLICT",
+          alreadyBoundTo: existing.successorAgentId,
+          error: `Predecessor ${predecessorAgentId} is already bound to ${existing.successorAgentId}`,
+        };
       }
-      return sortAllQueuedMessages(all);
+      const targetResolution = resolveHandoffTargetSync(existing.successorAgentId);
+      if (
+        hasMigrationFingerprintConflictSync(predecessorAgentId, targetResolution.resolvedAgentId)
+      ) {
+        return {
+          ok: false,
+          errorCode: "INVALID_HANDOFF",
+          error: "Queued message fingerprint conflict on successor",
+        };
+      }
+      const migratedRecords = migrateQueuedItemsSync(
+        predecessorAgentId,
+        targetResolution.resolvedAgentId,
+      );
+      return {
+        ok: true,
+        predecessorAgentId: existing.predecessorAgentId,
+        successorAgentId: existing.successorAgentId,
+        targetAgentId: targetResolution.resolvedAgentId,
+        handoffId: existing.handoffId,
+        epoch: existing.epoch,
+        boundAt: existing.boundAt,
+        idempotent: true,
+        migratedRecords,
+      };
+    }
+
+    if (successorArchived === true) {
+      return {
+        ok: false,
+        errorCode: "INVALID_HANDOFF",
+        error: `Successor agent ${successorAgentId} is archived`,
+      };
+    }
+
+    let outgoingResolution: HandoffTargetResolution;
+    try {
+      outgoingResolution = resolveHandoffTargetSync(successorAgentId);
+    } catch {
+      return {
+        ok: false,
+        errorCode: "HANDOFF_CYCLE",
+        error: "Existing successor handoff chain contains a cycle or exceeds depth limit",
+      };
+    }
+    if (outgoingResolution.chain.includes(predecessorAgentId)) {
+      return {
+        ok: false,
+        errorCode: "HANDOFF_CYCLE",
+        error: `Binding ${predecessorAgentId} -> ${successorAgentId} creates a cycle`,
+      };
+    }
+    const incomingHops = computeIncomingHandoffDepthSync(predecessorAgentId);
+    if (incomingHops + 1 + outgoingResolution.hopCount > MAX_HANDOFF_HOPS) {
+      return {
+        ok: false,
+        errorCode: "HANDOFF_CYCLE",
+        error: `Binding ${predecessorAgentId} -> ${successorAgentId} exceeds max handoff depth (${MAX_HANDOFF_HOPS})`,
+      };
+    }
+
+    const targetAgentId = outgoingResolution.resolvedAgentId;
+    if (hasMigrationFingerprintConflictSync(predecessorAgentId, targetAgentId)) {
+      return {
+        ok: false,
+        errorCode: "INVALID_HANDOFF",
+        error: "Queued message fingerprint conflict on successor",
+      };
+    }
+
+    links.set(predecessorAgentId, {
+      predecessorAgentId,
+      successorAgentId,
+      handoffId,
+      epoch,
+      boundAt,
+    });
+    const migratedRecords = migrateQueuedItemsSync(predecessorAgentId, targetAgentId);
+    return {
+      ok: true,
+      predecessorAgentId,
+      successorAgentId,
+      targetAgentId,
+      handoffId,
+      epoch,
+      boundAt,
+      idempotent: false,
+      migratedRecords,
+    };
+  }
+
+  return {
+    listAll() {
+      return runExclusive(async () => {
+        const all: PersistedQueuedMessage[] = [];
+        for (const state of queues.values()) {
+          for (const item of state.items) {
+            all.push(cloneQueuedMessage(item));
+          }
+        }
+        return sortAllQueuedMessages(all);
+      });
     },
     async listByRecipient(recipientId) {
       assertValidRecipientId(recipientId);
-      return serializer.run(recipientId, async () => {
+      return runExclusive(async () => {
         const state = queues.get(recipientId);
         return state ? state.items.map(cloneQueuedMessage) : [];
       });
     },
-    enqueue: (input) => mutate(input.recipientId, (current) => enqueueIntoQueue(current, input)),
+    async enqueue(input) {
+      assertValidRecipientId(input.recipientId);
+      return runExclusive(async () => {
+        const resolved = resolveHandoffTargetSync(input.recipientId);
+        const effectiveRecipientId = resolved.resolvedAgentId;
+        const forwarding =
+          resolved.hopCount > 0
+            ? { forwardedFromAgentId: input.recipientId, hopCount: resolved.hopCount }
+            : {};
+        const current = queues.get(effectiveRecipientId) ?? createEmptyRecipientQueueState();
+        const outcome = enqueueIntoQueue(
+          current,
+          effectiveRecipientId === input.recipientId
+            ? input
+            : { ...input, recipientId: effectiveRecipientId },
+        );
+        if (outcome.changed) {
+          queues.set(effectiveRecipientId, outcome.nextState);
+        }
+        if (outcome.result.status === "inserted" || outcome.result.status === "duplicate") {
+          return { ...outcome.result, ...forwarding };
+        }
+        return outcome.result;
+      });
+    },
     markDispatching: (recipientId, ids, attemptedAt) =>
       mutate(recipientId, (current) => markDispatchingInQueue(current, ids, attemptedAt)),
     revertDispatching: (recipientId, ids) =>
@@ -73,5 +339,29 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     withdraw: (recipientId, id) => mutate(recipientId, (current) => withdrawFromQueue(current, id)),
     remove: (recipientId, ids) => mutate(recipientId, (current) => removeFromQueue(current, ids)),
     clearRecipient: (recipientId) => mutate(recipientId, (current) => clearQueue(current)),
+    bindHandoff: (input) => runExclusive(async () => bindHandoffSync(input)),
+    getHandoffLink: (predecessorAgentId) =>
+      runExclusive(async () => {
+        const existing = links.get(predecessorAgentId);
+        return existing ? { ...existing } : null;
+      }),
+    listHandoffLinks: () =>
+      runExclusive(async () => Array.from(links.values(), (link) => ({ ...link }))),
+    resolveHandoffTarget: (agentId) => runExclusive(async () => resolveHandoffTargetSync(agentId)),
+    async migrateQueuedForBoundPredecessor(predecessorAgentId) {
+      assertValidRecipientId(predecessorAgentId);
+      return runExclusive(async () => {
+        const resolved = resolveHandoffTargetSync(predecessorAgentId);
+        if (resolved.hopCount === 0) return null;
+        if (hasMigrationFingerprintConflictSync(predecessorAgentId, resolved.resolvedAgentId)) {
+          throw new Error("handoff_migration_fingerprint_conflict");
+        }
+        const migratedRecords = migrateQueuedItemsSync(
+          predecessorAgentId,
+          resolved.resolvedAgentId,
+        );
+        return { targetAgentId: resolved.resolvedAgentId, migratedRecords };
+      });
+    },
   };
 }

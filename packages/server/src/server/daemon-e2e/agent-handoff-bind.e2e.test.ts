@@ -1,0 +1,304 @@
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import { expect, test } from "vitest";
+import { DaemonRpcError } from "@getpaseo/client";
+import { createTempDir } from "../../test-utils/temp-dir.js";
+import { resolveDaemonVersion } from "../daemon-version.js";
+import { makeOwnerIpcClient } from "../plugins/test-fixtures/access-e2e-harness.js";
+import { DaemonClient } from "../test-utils/daemon-client.js";
+import { createTestAgentClient } from "../test-utils/fake-agent-client.js";
+import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
+
+test("same-host handoff bind advertises capability, enforces archive refusal, forwards sends, and deduplicates retries", async () => {
+  const cwd = await createTempDir("agent-handoff-bind-");
+  const promptsByProviderSession: Array<{ text: string; sessionId: string }> = [];
+  let releaseBusyTurn!: () => void;
+  const busyTurnGate = new Promise<void>((resolve) => {
+    releaseBusyTurn = resolve;
+  });
+  let releaseSuccBusyTurn!: () => void;
+  const succBusyTurnGate = new Promise<void>((resolve) => {
+    releaseSuccBusyTurn = resolve;
+  });
+  let sessionCounter = 0;
+
+  const base = createTestAgentClient("codex", {
+    onStartTurn(prompt, ctx) {
+      const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+      promptsByProviderSession.push({ text, sessionId: ctx.sessionId });
+    },
+    async beforeTurnComplete(prompt) {
+      const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+      if (text.includes("HOLD_SUCC_BUSY")) {
+        await succBusyTurnGate;
+      } else if (text.includes("HOLD_BUSY")) {
+        await busyTurnGate;
+      }
+    },
+  });
+  const origCreate = base.createSession.bind(base);
+  base.createSession = async (...args) => {
+    sessionCounter += 1;
+    return origCreate(...args);
+  };
+
+  let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+  let client: DaemonClient | undefined;
+  try {
+    daemon = await createTestPaseoDaemon({
+      paseoHomeRoot: path.join(cwd, "home"),
+      workDir: path.join(cwd, "static"),
+      cleanup: false,
+      pluginsEnabled: false,
+      agentClients: { codex: base },
+    });
+    client = new DaemonClient({ url: `ws://127.0.0.1:${daemon.port}/ws` });
+    await client.connect();
+
+    expect(client.getLastServerInfoMessage()?.features?.agentHandoffBind).toBe(true);
+
+    const pred = await client.createAgent({ config: { provider: "codex", cwd } });
+    const succ = await client.createAgent({ config: { provider: "codex", cwd } });
+    const other = await client.createAgent({ config: { provider: "codex", cwd } });
+
+    // Start a busy turn on pred so the next queued message stays undelivered.
+    await client.sendMessage(pred.id, "HOLD_BUSY");
+    await expect
+      .poll(() => promptsByProviderSession.some((p) => p.text.includes("HOLD_BUSY")), {
+        timeout: 5_000,
+      })
+      .toBe(true);
+
+    const queued = await client.sendMessage(pred.id, "MIGRATE_ME", {
+      activeTurnBehavior: "queue",
+      messageId: "mid-migrate-1",
+    });
+    expect(queued.deliveryStatus).toBe("queued");
+
+    // Archive without binding fails closed with AGENT_QUEUE_NONEMPTY + undeliveredCount.
+    let archiveError: unknown;
+    try {
+      await client.archiveAgent(pred.id);
+    } catch (err) {
+      archiveError = err;
+    }
+    expect(archiveError).toBeInstanceOf(DaemonRpcError);
+    expect(archiveError).toMatchObject({
+      code: "AGENT_QUEUE_NONEMPTY",
+      undeliveredCount: 1,
+    });
+
+    // Validation & cycle refusals.
+    const selfRes = await client.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: pred.id,
+      handoffId: "h-self",
+    });
+    expect(selfRes).toMatchObject({ ok: false, errorCode: "HANDOFF_CYCLE" });
+
+    const missingRes = await client.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: "00000000-0000-4000-8000-000000000404",
+      handoffId: "h-missing",
+    });
+    expect(missingRes).toMatchObject({ ok: false, errorCode: "AGENT_NOT_FOUND" });
+
+    const blankRes = await client.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: succ.id,
+      handoffId: "   ",
+    });
+    expect(blankRes).toMatchObject({ ok: false, errorCode: "INVALID_HANDOFF" });
+
+    // Hold succ busy so MIGRATE_ME stays queued on succ for the duplicate-while-queued check.
+    await client.sendMessage(succ.id, "HOLD_SUCC_BUSY");
+    await expect
+      .poll(() => promptsByProviderSession.some((p) => p.text.includes("HOLD_SUCC_BUSY")), {
+        timeout: 5_000,
+      })
+      .toBe(true);
+
+    // Real bind migrates MIGRATE_ME atomically onto succ.
+    const bindRes = await client.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: succ.id,
+      handoffId: "hoff-1",
+      epoch: 9,
+    });
+    expect(bindRes).toMatchObject({
+      ok: true,
+      predecessorAgentId: pred.id,
+      successorAgentId: succ.id,
+      handoffId: "hoff-1",
+      epoch: 9,
+      idempotent: false,
+      migratedCount: 1,
+      migratedMessageIds: ["mid-migrate-1"],
+    });
+    expect(bindRes.error).toBeUndefined();
+    expect(bindRes.errorCode).toBeUndefined();
+
+    // Retry while MIGRATE_ME is still queued on busy succ: hopCount stays 1 (no double-counting).
+    const queuedDupRetry = await client.sendMessage(pred.id, "MIGRATE_ME", {
+      activeTurnBehavior: "queue",
+      messageId: "mid-migrate-1",
+    });
+    expect(queuedDupRetry).toMatchObject({
+      resolvedAgentId: succ.id,
+      forwardedFromAgentId: pred.id,
+      hopCount: 1,
+    });
+
+    // Idempotent retry & conflict refusal.
+    const retryRes = await client.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: succ.id,
+      handoffId: "hoff-1",
+      epoch: 9,
+    });
+    expect(retryRes).toMatchObject({ ok: true, idempotent: true, migratedCount: 0 });
+
+    const conflictRes = await client.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: other.id,
+      handoffId: "hoff-2",
+      epoch: 10,
+    });
+    expect(conflictRes).toMatchObject({
+      ok: false,
+      errorCode: "HANDOFF_CONFLICT",
+      alreadyBoundTo: succ.id,
+    });
+
+    // Release succ so MIGRATE_ME drains exactly once.
+    releaseSuccBusyTurn();
+    await expect
+      .poll(() => promptsByProviderSession.some((p) => p.text.includes("MIGRATE_ME")), {
+        timeout: 10_000,
+      })
+      .toBe(true);
+
+    // Retry with same messageId to pred does not duplicate on succ.
+    const dupRetry = await client.sendMessage(pred.id, "MIGRATE_ME", {
+      activeTurnBehavior: "queue",
+      messageId: "mid-migrate-1",
+    });
+    expect(dupRetry).toMatchObject({
+      resolvedAgentId: succ.id,
+      forwardedFromAgentId: pred.id,
+      hopCount: 1,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(promptsByProviderSession.filter((p) => p.text.includes("MIGRATE_ME"))).toHaveLength(1);
+
+    // Now pred can be archived cleanly without force!
+    releaseBusyTurn();
+    await client.waitForFinish(pred.id, 10_000);
+    await client.archiveAgent(pred.id);
+
+    // Late send to archived bound predecessor forwards to active successor with forwarding metadata.
+    const forwarded = await client.sendMessage(pred.id, "AFTER_ARCHIVE", {
+      activeTurnBehavior: "queue",
+      messageId: "mid-after-1",
+    });
+    expect(forwarded).toMatchObject({
+      resolvedAgentId: succ.id,
+      forwardedFromAgentId: pred.id,
+      hopCount: 1,
+    });
+    await expect
+      .poll(() => promptsByProviderSession.some((p) => p.text.includes("AFTER_ARCHIVE")), {
+        timeout: 10_000,
+      })
+      .toBe(true);
+    expect(sessionCounter).toBeGreaterThanOrEqual(3);
+  } finally {
+    releaseBusyTurn();
+    releaseSuccBusyTurn();
+    await client?.close();
+    await daemon?.close();
+  }
+}, 45_000);
+
+test("scoped session is denied out-of-scope handoff binds and redirected sends", async () => {
+  const cwd = await createTempDir("agent-handoff-scope-");
+  const allowedDir = path.join(cwd, "allowed");
+  const outsideDir = path.join(cwd, "outside");
+  await Promise.all([mkdir(allowedDir), mkdir(outsideDir)]);
+
+  let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+  let admin: DaemonClient | undefined;
+  let scoped: DaemonClient | undefined;
+  let owner: ReturnType<typeof makeOwnerIpcClient> | undefined;
+  try {
+    daemon = await createTestPaseoDaemon({
+      paseoHomeRoot: path.join(cwd, "home"),
+      workDir: path.join(cwd, "static"),
+      cleanup: false,
+      pluginsEnabled: false,
+      agentClients: { codex: createTestAgentClient("codex") },
+    });
+    owner = makeOwnerIpcClient(
+      daemon.ownerEndpoint!,
+      resolveDaemonVersion(import.meta.url),
+      "owner-handoff",
+    );
+    await owner.connect();
+    admin = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      clientId: "cid_handoff_admin",
+    });
+    await admin.connect();
+    const beforeIds = new Set(
+      (await owner.listConnectedClients({ includeInternal: true })).sessions.map(
+        (s) => s.sessionId,
+      ),
+    );
+    scoped = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      clientId: "cid_handoff_scoped",
+    });
+    await scoped.connect();
+
+    const pred = await admin.createAgent({ config: { provider: "codex", cwd: allowedDir } });
+    const succ = await admin.createAgent({ config: { provider: "codex", cwd: outsideDir } });
+
+    const { sessions } = await owner.listConnectedClients({ includeInternal: true });
+    const scopedSession = sessions.find((s) => !beforeIds.has(s.sessionId));
+    expect(scopedSession).toBeTruthy();
+    await owner.setAccessSessionScope(scopedSession!.sessionId, { pathPrefixes: [allowedDir] });
+
+    // Bind involving out-of-scope successor is denied with access_denied.
+    await expect(
+      scoped.bindAgentHandoff({
+        predecessorAgentId: pred.id,
+        successorAgentId: succ.id,
+        handoffId: "hoff-scope-denied",
+      }),
+    ).rejects.toMatchObject({ code: "access_denied" });
+
+    // Owner/admin binds pred -> succ cleanly.
+    const bound = await admin.bindAgentHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: succ.id,
+      handoffId: "hoff-scope-admin",
+      epoch: 1,
+    });
+    expect(bound.ok).toBe(true);
+
+    // Redirected send to in-scope pred whose bound successor is outside scope is denied with access_denied.
+    let sendError: unknown;
+    try {
+      await scoped.sendMessage(pred.id, "FORBIDDEN_REDIRECT");
+    } catch (err) {
+      sendError = err;
+    }
+    expect(sendError).toBeInstanceOf(DaemonRpcError);
+    expect(sendError).toMatchObject({ code: "access_denied" });
+  } finally {
+    await scoped?.close();
+    await admin?.close();
+    await owner?.close();
+    await daemon?.close();
+  }
+}, 45_000);

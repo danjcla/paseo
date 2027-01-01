@@ -12,6 +12,7 @@ import { DiffSession } from "./diff/index.js";
 import pLimit from "p-limit";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import {
+  AgentQueueNonEmptyError,
   projectAgentMessageReceipt,
   type AgentPromptSource,
   type AgentMessageBehavior,
@@ -1156,6 +1157,7 @@ export class Session {
   private readonly checkoutSession: CheckoutSession;
   private readonly diffSession: DiffSession;
   private readonly scheduleSession: ScheduleSession;
+  private readonly scheduleService: ScheduleService;
   private readonly providerCatalogSession: ProviderCatalogSession;
   private readonly authenticationSession: AuthenticationSession;
   private readonly usageSession: UsageSession;
@@ -1542,6 +1544,7 @@ export class Session {
         await this.workspaceUpdates.emitForCwd(cwd);
       },
     });
+    this.scheduleService = scheduleService;
     this.scheduleSession = new ScheduleSession({
       host: { emit: (msg) => this.emit(msg) },
       scheduleService,
@@ -3247,56 +3250,7 @@ export class Session {
         if (isAuthenticationRequest(msg)) await this.authenticationSession.handle(msg, source);
         else await this.dispatchInboundMessage(msg, source);
       } catch (error) {
-        if (error instanceof PluginAccessDeniedError) {
-          this.emitAccessDenied({
-            operation: `plugin.rpc:${error.pluginId}.${error.method}`,
-            requirement: { kind: "any_permission", permissions: error.requiredPermissions },
-            reason: error.message,
-          });
-          const requestId = sessionRequestId(msg);
-          if (requestId) {
-            this.emit({
-              type: "rpc_error",
-              payload: {
-                requestId,
-                requestType: msg.type,
-                error: error.message,
-                code: error.code,
-              },
-            });
-          }
-          return;
-        }
-        const err = error instanceof Error ? error : new Error(String(error));
-        this.sessionLogger.error({ err }, "Error handling message");
-
-        const requestId =
-          "requestId" in msg && typeof msg.requestId === "string" ? msg.requestId : undefined;
-        if (typeof requestId === "string") {
-          try {
-            this.emit({
-              type: "rpc_error",
-              payload: {
-                requestId,
-                requestType: msg.type,
-                error: `Request failed: ${err.message}`,
-                code: "handler_error",
-              },
-            });
-          } catch (emitError) {
-            this.sessionLogger.error({ err: emitError }, "Failed to emit rpc_error");
-          }
-        }
-
-        this.emit({
-          type: "activity_log",
-          payload: {
-            id: uuidv4(),
-            timestamp: new Date(),
-            type: "error",
-            content: `Error: ${err.message}`,
-          },
-        });
+        this.handleInboundDispatchError(msg, error);
       }
     } finally {
       this.inflightRequests--;
@@ -4287,7 +4241,9 @@ export class Session {
       case "delete_agent_request":
         return this.handleDeleteAgentRequest(msg.agentId, msg.requestId);
       case "archive_agent_request":
-        return this.handleArchiveAgentRequest(msg.agentId, msg.requestId);
+        return this.handleArchiveAgentRequest(msg.agentId, msg.requestId, msg.force === true);
+      case "agent.handoff.bind.request":
+        return this.handleBindAgentHandoffRequest(msg);
       case "agent.unarchive.request":
         return this.handleUnarchiveAgentRequest(msg.agentId, msg.requestId);
       case "close_items_request":
@@ -4899,10 +4855,190 @@ export class Session {
     });
   }
 
-  private async handleArchiveAgentRequest(agentId: string, requestId: string): Promise<void> {
-    this.sessionLogger.info({ agentId }, `Archiving agent ${agentId}`);
+  private handleInboundDispatchError(msg: SessionInboundMessage, error: unknown): void {
+    if (error instanceof AgentQueueNonEmptyError) {
+      const requestId = sessionRequestId(msg);
+      if (requestId) {
+        this.emit({
+          type: "rpc_error",
+          payload: {
+            requestId,
+            requestType: msg.type,
+            error: error.message,
+            code: error.code,
+            undeliveredCount: error.undeliveredCount,
+          },
+        });
+      }
+      return;
+    }
+    if (error instanceof PluginAccessDeniedError) {
+      this.emitAccessDenied({
+        operation: `plugin.rpc:${error.pluginId}.${error.method}`,
+        requirement: { kind: "any_permission", permissions: error.requiredPermissions },
+        reason: error.message,
+      });
+      const requestId = sessionRequestId(msg);
+      if (requestId) {
+        this.emit({
+          type: "rpc_error",
+          payload: {
+            requestId,
+            requestType: msg.type,
+            error: error.message,
+            code: error.code,
+          },
+        });
+      }
+      return;
+    }
+    const err = error instanceof Error ? error : new Error(String(error));
+    this.sessionLogger.error({ err }, "Error handling message");
 
-    const { archivedAt } = await this.archiveAgentForClose(agentId);
+    const requestId =
+      "requestId" in msg && typeof msg.requestId === "string" ? msg.requestId : undefined;
+    if (typeof requestId === "string") {
+      try {
+        this.emit({
+          type: "rpc_error",
+          payload: {
+            requestId,
+            requestType: msg.type,
+            error: `Request failed: ${err.message}`,
+            code: "handler_error",
+          },
+        });
+      } catch (emitError) {
+        this.sessionLogger.error({ err: emitError }, "Failed to emit rpc_error");
+      }
+    }
+
+    this.emit({
+      type: "activity_log",
+      payload: {
+        id: uuidv4(),
+        timestamp: new Date(),
+        type: "error",
+        content: `Error: ${err.message}`,
+      },
+    });
+  }
+
+  private async validateBindHandoffAgents(
+    predecessorAgentId: string,
+    successorAgentId: string,
+  ): Promise<{ ok: true; successorArchived: boolean } | { ok: false; error: string }> {
+    const [livePred, storedPred, liveSucc, storedSucc] = await Promise.all([
+      Promise.resolve(this.agentManager.getAgent(predecessorAgentId)),
+      this.agentStorage.get(predecessorAgentId),
+      Promise.resolve(this.agentManager.getAgent(successorAgentId)),
+      this.agentStorage.get(successorAgentId),
+    ]);
+    if ((!livePred && !storedPred) || livePred?.internal || storedPred?.internal) {
+      return { ok: false, error: `Unknown predecessor agent '${predecessorAgentId}'` };
+    }
+    if ((!liveSucc && !storedSucc) || liveSucc?.internal || storedSucc?.internal) {
+      return { ok: false, error: `Unknown successor agent '${successorAgentId}'` };
+    }
+    return { ok: true, successorArchived: Boolean(storedSucc?.archivedAt) };
+  }
+
+  private async handleBindAgentHandoffRequest(
+    msg: Extract<SessionInboundMessage, { type: "agent.handoff.bind.request" }>,
+  ): Promise<void> {
+    const { requestId, predecessorAgentId, successorAgentId, handoffId } = msg;
+    const epoch = msg.epoch ?? null;
+    const emitFailure = (
+      errorCode: "HANDOFF_CONFLICT" | "HANDOFF_CYCLE" | "AGENT_NOT_FOUND" | "INVALID_HANDOFF",
+      error: string,
+      alreadyBoundTo?: string,
+    ) => {
+      this.emit({
+        type: "agent.handoff.bind.response",
+        payload: {
+          requestId,
+          ok: false,
+          predecessorAgentId,
+          successorAgentId,
+          handoffId,
+          epoch,
+          boundAt: null,
+          idempotent: false,
+          migratedCount: 0,
+          migratedMessageIds: [],
+          ...(alreadyBoundTo ? { alreadyBoundTo } : {}),
+          error,
+          errorCode,
+        },
+      });
+    };
+
+    if (!predecessorAgentId.trim() || !successorAgentId.trim() || !handoffId.trim()) {
+      emitFailure(
+        "INVALID_HANDOFF",
+        "predecessorAgentId, successorAgentId, and handoffId must be non-empty",
+      );
+      return;
+    }
+    if (epoch !== null && (!Number.isInteger(epoch) || epoch < 0)) {
+      emitFailure("INVALID_HANDOFF", "epoch must be null or a non-negative integer");
+      return;
+    }
+    if (predecessorAgentId === successorAgentId) {
+      emitFailure("HANDOFF_CYCLE", "Cannot bind an agent to itself");
+      return;
+    }
+
+    const agents = await this.validateBindHandoffAgents(predecessorAgentId, successorAgentId);
+    if (!agents.ok) {
+      emitFailure("AGENT_NOT_FOUND", agents.error);
+      return;
+    }
+
+    const result = await this.agentMessages.bindHandoff({
+      predecessorAgentId,
+      successorAgentId,
+      handoffId,
+      epoch,
+      successorArchived: agents.successorArchived,
+    });
+    if (!result.ok) {
+      emitFailure(result.errorCode, result.error, result.alreadyBoundTo);
+      return;
+    }
+
+    await this.agentQueue.flush({ agentId: predecessorAgentId });
+    await this.agentQueue.flush({ agentId: result.targetAgentId });
+    await this.scheduleService.onHandoffBound(predecessorAgentId, result.targetAgentId);
+
+    this.emit({
+      type: "agent.handoff.bind.response",
+      payload: {
+        requestId,
+        ok: true,
+        predecessorAgentId: result.predecessorAgentId,
+        successorAgentId: result.successorAgentId,
+        handoffId: result.handoffId,
+        epoch: result.epoch,
+        boundAt: result.boundAt,
+        idempotent: result.idempotent,
+        migratedCount: result.migratedRecords.length,
+        migratedMessageIds: result.migratedRecords.map((record) => record.id),
+      },
+    });
+  }
+
+  private async handleArchiveAgentRequest(
+    agentId: string,
+    requestId: string,
+    force = false,
+  ): Promise<void> {
+    this.sessionLogger.info({ agentId, force }, `Archiving agent ${agentId}`);
+
+    const { archivedAt } = await this.archiveAgentForClose(
+      agentId,
+      force ? { force: true } : undefined,
+    );
 
     this.emit({
       type: "agent_archived",
@@ -4916,7 +5052,7 @@ export class Session {
 
   private async archiveAgentForClose(
     agentId: string,
-    options?: { emitWorkspaceUpdate?: boolean },
+    options?: { emitWorkspaceUpdate?: boolean; force?: boolean },
   ): Promise<{ agentId: string; archivedAt: string; workspaceId: string | null }> {
     const { archivedAt, record: archivedRecord } = await archiveAgentCommand(
       {
@@ -4925,7 +5061,10 @@ export class Session {
         logger: this.sessionLogger,
       },
       agentId,
-      { caller: this.currentCaller() },
+      {
+        caller: this.currentCaller(),
+        ...(options?.force ? { force: true } : {}),
+      },
     );
 
     let workspaceId = archivedRecord?.workspaceId ?? null;
@@ -11732,6 +11871,99 @@ export class Session {
     });
   }
 
+  private async resolveSendHandoffTarget(
+    requestedAgentId: string,
+    msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
+  ) {
+    const handoff = await this.agentMessages.resolveHandoffTarget(requestedAgentId);
+    if (handoff.hopCount > 0 && this.authorization.hasScope()) {
+      await this.scopeResolver.refresh();
+      const allowed = await this.scopeResolver.allowsAgentId(handoff.resolvedAgentId);
+      if (!allowed) {
+        const reason = `Agent ${handoff.resolvedAgentId} is outside this session's scope`;
+        this.emitAccessDenied({
+          operation: msg.type,
+          requirement: SCOPE_DENIAL_REQUIREMENT,
+          reason,
+        });
+        this.emit({
+          type: "rpc_error",
+          payload: {
+            requestId: msg.requestId,
+            requestType: msg.type,
+            error: reason,
+            code: "access_denied",
+          },
+        });
+        return null;
+      }
+    }
+    return handoff;
+  }
+
+  private async flushSendRecipientQueues(
+    agentId: string,
+    messageReceipt: AgentMessageReceipt | undefined,
+  ): Promise<void> {
+    await this.agentQueue.flush({ agentId });
+    if (messageReceipt?.resolvedAgentId && messageReceipt.resolvedAgentId !== agentId) {
+      await this.agentQueue.flush({ agentId: messageReceipt.resolvedAgentId });
+    }
+  }
+
+  private emitSendAgentMessageAccepted(
+    requestId: string,
+    requestedAgentId: string,
+    handoff: { resolvedAgentId: string; hopCount: number },
+    messageReceipt: AgentMessageReceipt | undefined,
+  ): void {
+    const extraHops =
+      messageReceipt?.resolvedAgentId && messageReceipt.resolvedAgentId !== handoff.resolvedAgentId
+        ? (messageReceipt.hopCount ?? 1)
+        : 0;
+    const finalResolvedAgentId =
+      extraHops > 0 && messageReceipt?.resolvedAgentId
+        ? messageReceipt.resolvedAgentId
+        : handoff.resolvedAgentId;
+    const totalHops = handoff.hopCount + extraHops;
+    const projectedReceipt = messageReceipt
+      ? (() => {
+          const {
+            resolvedAgentId: _resolvedAgentId,
+            forwardedFromAgentId: _forwardedFromAgentId,
+            hopCount: _hopCount,
+            ...rest
+          } = projectAgentMessageReceipt(messageReceipt);
+          return rest;
+        })()
+      : undefined;
+    this.emit({
+      type: "send_agent_message_response",
+      payload: {
+        requestId,
+        agentId: requestedAgentId,
+        accepted: true,
+        ...projectedReceipt,
+        ...(totalHops > 0
+          ? {
+              resolvedAgentId: finalResolvedAgentId,
+              forwardedFromAgentId: requestedAgentId,
+              hopCount: totalHops,
+            }
+          : {}),
+        error: null,
+      },
+    });
+  }
+
+  private handleSendAgentMessageError(requestId: string, agentId: string, error: unknown): void {
+    if (this.delivery.requestSignal.aborted) return;
+    if (!(error instanceof ArchivedAgentMessageError)) {
+      this.handleAgentRunError(agentId, error, "Failed to send agent message");
+    }
+    this.emitSendAgentMessageRejected(requestId, agentId, errorToFriendlyMessage(error));
+  }
+
   private async handleSendAgentMessageRequest(
     msg: Extract<SessionInboundMessage, { type: "send_agent_message_request" }>,
   ): Promise<void> {
@@ -11742,7 +11974,11 @@ export class Session {
     }
 
     try {
-      const agentId = resolved.agentId;
+      const requestedAgentId = resolved.agentId;
+      const handoff = await this.resolveSendHandoffTarget(requestedAgentId, msg);
+      if (!handoff) return;
+      const agentId = handoff.resolvedAgentId;
+      const aliasAgentIds = handoff.chain.slice(0, -1);
       if (msg.providerSwitch) assertCanSwitchProvider(msg);
       // An empty id names nothing, the same as no id.
       const messageId = msg.messageId || undefined;
@@ -11898,7 +12134,7 @@ export class Session {
             if (error instanceof Error && error.name === "AbortError") return;
             this.handleAgentRunError(agentId, error, "Failed to dispatch queued agent message");
           });
-          await this.agentQueue.flush({ agentId });
+          await this.flushSendRecipientQueues(agentId, result.receipt);
           return "queued";
         }
         if (result.disposition === "dispatched") {
@@ -11919,16 +12155,18 @@ export class Session {
         if (messageId)
           await this.messageReceipts.accept({
             agentId,
+            ...(aliasAgentIds.length > 0 ? { aliasAgentIds } : {}),
             messageId,
             resolveRequest: getRequest,
             resolveLegacyFingerprint: getLegacyFingerprint,
             admit: enqueue,
           });
         else await enqueue();
-        await this.agentQueue.flush({ agentId });
+        await this.flushSendRecipientQueues(agentId, messageReceipt);
       } else if (messageId) {
         await this.messageReceipts.send({
           agentId,
+          ...(aliasAgentIds.length > 0 ? { aliasAgentIds } : {}),
           messageId,
           request: await getRequest(),
           send,
@@ -11937,26 +12175,9 @@ export class Session {
         await send(async () => {});
       }
 
-      this.emit({
-        type: "send_agent_message_response",
-        payload: {
-          requestId: msg.requestId,
-          agentId,
-          accepted: true,
-          ...(messageReceipt ? projectAgentMessageReceipt(messageReceipt) : {}),
-          error: null,
-        },
-      });
+      this.emitSendAgentMessageAccepted(msg.requestId, requestedAgentId, handoff, messageReceipt);
     } catch (error) {
-      if (this.delivery.requestSignal.aborted) return;
-      if (!(error instanceof ArchivedAgentMessageError)) {
-        this.handleAgentRunError(resolved.agentId, error, "Failed to send agent message");
-      }
-      this.emitSendAgentMessageRejected(
-        msg.requestId,
-        resolved.agentId,
-        errorToFriendlyMessage(error),
-      );
+      this.handleSendAgentMessageError(msg.requestId, resolved.agentId, error);
     }
   }
 

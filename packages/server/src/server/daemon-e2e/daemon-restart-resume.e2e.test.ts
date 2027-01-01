@@ -402,9 +402,14 @@ async function promptsContaining(root: string, text: string): Promise<string[]> 
   return (await readAllPrompts(root)).filter((prompt) => prompt.includes(text));
 }
 /** An agent whose turn stays open until the daemon process goes away. */
-async function createBusyAgent(client: DaemonClient, paseoHome: string, cwd: string) {
+async function createBusyAgent(
+  client: DaemonClient,
+  paseoHome: string,
+  cwd: string,
+  prompt = "HOLD_CHILD",
+) {
   const agent = await client.createAgent({ provider: "claude", cwd, modeId: "full-access" });
-  await client.sendMessage(agent.id, "HOLD_CHILD");
+  await client.sendMessage(agent.id, prompt);
   await expect
     .poll(
       async () =>
@@ -503,11 +508,45 @@ test.each([false, true])(
   60000,
 );
 
+/** Leaves the queue as a crash does between the provider taking a message and its removal. */
+async function saveInterruptedDispatch(
+  paseoHome: string,
+  message: { recipientId: string; id: string; text: string },
+): Promise<void> {
+  const database = openDaemonDatabase({
+    path: path.join(paseoHome, "paseo.db"),
+    modules: [agentMessageQueueSchema],
+    logger: createTestLogger(),
+  });
+  try {
+    const store = createSqliteAgentMessageQueueStore(database);
+    const enqueuedAt = new Date().toISOString();
+    await store.enqueue({
+      ...message,
+      enqueuedAt,
+      attachments: [],
+      source: null,
+      unarchive: true,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+    });
+    await store.markDispatching(message.recipientId, [message.id], enqueuedAt);
+  } finally {
+    database.close();
+  }
+}
+
 test("Stop halts only the current turn and auto-drains queued human prompts without holding", async () => {
   await withDaemons(async ({ root, start, connect }) => {
     const first = await start();
     const client = await connect(first.port);
-    const agentId = await createBusyAgent(client, first.paseoHome, first.cwd);
+    const agentId = await createBusyAgent(
+      client,
+      first.paseoHome,
+      first.cwd,
+      "Wait until interrupted",
+    );
     await client.sendMessage(agentId, "AUTO_DRAIN_NOTE", { activeTurnBehavior: "queue" });
     await client.cancelAgent(agentId);
 
@@ -531,7 +570,14 @@ test("archive and delete drop a recipient's queue, and shutdown keeps it", async
     for (const agentId of [archived, deleted, kept])
       await client.sendMessage(agentId, `NOTE_FOR_${agentId}`, { activeTurnBehavior: "queue" });
 
-    await client.archiveAgent(archived);
+    await expect(client.archiveAgent(archived)).rejects.toMatchObject({
+      code: "AGENT_QUEUE_NONEMPTY",
+      undeliveredCount: 1,
+    });
+    expect(await readSavedQueue(first.paseoHome, archived)).toMatchObject([
+      { text: `NOTE_FOR_${archived}`, held: false },
+    ]);
+    await client.archiveAgent(archived, { force: true });
     await client.deleteAgent(deleted);
 
     await expect.poll(() => readSavedQueue(first.paseoHome, archived), SETTLE).toEqual([]);

@@ -4,13 +4,18 @@ import type {
   AgentMessageOriginTransport,
   QueuedProviderSwitch,
 } from "@getpaseo/protocol/messages";
-import type { DaemonDatabase, SchemaModule, WriteSql } from "../../../database/index.js";
+import type { DaemonDatabase, ReadSql, SchemaModule, WriteSql } from "../../../database/index.js";
 import type { AgentPromptSource } from "../envelope.js";
 import {
   MAX_AGENT_QUEUE_DEPTH,
+  MAX_HANDOFF_HOPS,
   type AgentMessageQueueStore,
+  type BindHandoffStoreInput,
+  type BindHandoffStoreResult,
   type EnqueueStoreInput,
   type EnqueueStoreResult,
+  type HandoffLinkRecord,
+  type HandoffTargetResolution,
   type PersistedQueuedMessage,
   type PromoteStoreResult,
   type QueuedMessageSender,
@@ -18,7 +23,12 @@ import {
   type QueuedMessageUrgency,
   type WithdrawStoreResult,
 } from "../store.js";
-import { assertValidRecipientId, cloneQueuedMessage, sortQueuedMessages } from "./queue-state.js";
+import {
+  assertValidRecipientId,
+  cloneQueuedMessage,
+  sortQueuedMessages,
+  validateBindHandoffInput,
+} from "./queue-state.js";
 
 /**
  * Tables of the agent message queue store.
@@ -71,6 +81,19 @@ ALTER TABLE agent_message_queue_items
   );
 `;
 
+const SCHEMA_V3 = `
+CREATE TABLE agent_handoff_links (
+  predecessor_agent_id TEXT PRIMARY KEY,
+  successor_agent_id TEXT NOT NULL,
+  handoff_id TEXT NOT NULL,
+  epoch INTEGER CHECK (epoch IS NULL OR epoch >= 0),
+  bound_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_agent_handoff_links_successor
+  ON agent_handoff_links (successor_agent_id);
+`;
+
 /** The agent message queue store's schema in the daemon database. */
 export const agentMessageQueueSchema: SchemaModule = {
   name: "agent_message_queues",
@@ -80,6 +103,8 @@ export const agentMessageQueueSchema: SchemaModule = {
     { up: (sql) => sql.exec("ALTER TABLE agent_message_queue_items ADD COLUMN author_json TEXT") },
     // Fork soft-steer scheduling columns.
     { up: (sql) => sql.exec(SCHEMA_V2) },
+    // Same-host successor binding links for durable queue forwarding and migration.
+    { up: (sql) => sql.exec(SCHEMA_V3) },
   ],
 };
 
@@ -287,14 +312,307 @@ function allocateSequence(input: {
   };
 }
 
+interface HandoffLinkRow {
+  predecessor_agent_id: string;
+  successor_agent_id: string;
+  handoff_id: string;
+  epoch: number | null;
+  bound_at: string;
+}
+
+function deserializeHandoffLink(row: HandoffLinkRow): HandoffLinkRecord {
+  return {
+    predecessorAgentId: row.predecessor_agent_id,
+    successorAgentId: row.successor_agent_id,
+    handoffId: row.handoff_id,
+    epoch: row.epoch,
+    boundAt: row.bound_at,
+  };
+}
+
+function resolveHandoffTargetInTx(sql: ReadSql, startAgentId: string): HandoffTargetResolution {
+  const visited = new Set<string>([startAgentId]);
+  const chain: string[] = [startAgentId];
+  let current = startAgentId;
+  let hopCount = 0;
+
+  while (true) {
+    const row = sql.get<{ successor_agent_id: string }>(
+      "SELECT successor_agent_id FROM agent_handoff_links WHERE predecessor_agent_id = ?",
+      current,
+    );
+    if (!row) {
+      return {
+        requestedAgentId: startAgentId,
+        resolvedAgentId: current,
+        ...(hopCount > 0 ? { forwardedFromAgentId: startAgentId } : {}),
+        hopCount,
+        chain,
+      };
+    }
+    const next = row.successor_agent_id;
+    hopCount += 1;
+    if (visited.has(next) || hopCount > MAX_HANDOFF_HOPS) {
+      throw new Error("handoff_chain_cycle_or_depth_exceeded");
+    }
+    visited.add(next);
+    chain.push(next);
+    current = next;
+  }
+}
+
+function computeIncomingHandoffDepth(sql: ReadSql, startAgentId: string): number {
+  const queue: Array<{ id: string; depth: number }> = [{ id: startAgentId, depth: 0 }];
+  const seen = new Set<string>([startAgentId]);
+  let maxDepth = 0;
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const rows = sql.all<{ predecessor_agent_id: string }>(
+      "SELECT predecessor_agent_id FROM agent_handoff_links WHERE successor_agent_id = ?",
+      current.id,
+    );
+    for (const row of rows) {
+      const nextDepth = current.depth + 1;
+      if (nextDepth > MAX_HANDOFF_HOPS) {
+        return nextDepth;
+      }
+      if (nextDepth > maxDepth) maxDepth = nextDepth;
+      if (!seen.has(row.predecessor_agent_id)) {
+        seen.add(row.predecessor_agent_id);
+        queue.push({ id: row.predecessor_agent_id, depth: nextDepth });
+      }
+    }
+  }
+  return maxDepth;
+}
+
+function hasMigrationFingerprintConflict(
+  sql: ReadSql,
+  predecessorAgentId: string,
+  targetAgentId: string,
+): boolean {
+  const queuedRows = sql.all<{ id_json: string; fingerprint_json: string | null }>(
+    "SELECT id_json, fingerprint_json FROM agent_message_queue_items " +
+      "WHERE recipient_id = ? AND state = 'queued' ORDER BY seq ASC",
+    predecessorAgentId,
+  );
+  for (const row of queuedRows) {
+    const existingOnTarget = sql.get<{ fingerprint_json: string | null }>(
+      "SELECT fingerprint_json FROM agent_message_queue_items WHERE recipient_id = ? AND id_json = ?",
+      targetAgentId,
+      row.id_json,
+    );
+    if (existingOnTarget && existingOnTarget.fingerprint_json !== row.fingerprint_json) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function migrateQueuedItemsInTx(
+  sql: WriteSql,
+  predecessorAgentId: string,
+  targetAgentId: string,
+): PersistedQueuedMessage[] {
+  if (predecessorAgentId === targetAgentId) return [];
+  const rows = sql.all<QueueItemRow>(
+    `SELECT ${ITEM_COLUMNS} FROM agent_message_queue_items ` +
+      "WHERE recipient_id = ? AND state = 'queued' ORDER BY seq ASC",
+    predecessorAgentId,
+  );
+  if (rows.length === 0) return [];
+
+  const targetMeta = sql.get<{ next_seq: number }>(
+    "SELECT next_seq FROM agent_message_queue_recipients WHERE recipient_id = ?",
+    targetAgentId,
+  );
+  let nextSeq = targetMeta?.next_seq ?? 1;
+  sql.run(
+    "INSERT INTO agent_message_queue_recipients (recipient_id, next_seq) VALUES (?, ?) " +
+      "ON CONFLICT (recipient_id) DO NOTHING",
+    targetAgentId,
+    nextSeq,
+  );
+
+  const migratedRecords: PersistedQueuedMessage[] = [];
+  for (const row of rows) {
+    const existingOnTarget = sql.get<{ fingerprint_json: string | null }>(
+      "SELECT fingerprint_json FROM agent_message_queue_items WHERE recipient_id = ? AND id_json = ?",
+      targetAgentId,
+      row.id_json,
+    );
+    if (existingOnTarget) {
+      if (existingOnTarget.fingerprint_json !== row.fingerprint_json) {
+        throw new Error("handoff_migration_fingerprint_conflict");
+      }
+      sql.run(
+        "DELETE FROM agent_message_queue_items WHERE recipient_id = ? AND id_json = ?",
+        predecessorAgentId,
+        row.id_json,
+      );
+      continue;
+    }
+    const seq = nextSeq;
+    nextSeq += 1;
+    const updated = sql.get<QueueItemRow>(
+      "UPDATE agent_message_queue_items " +
+        "SET recipient_id = ?, seq = ?, held = 0 " +
+        "WHERE recipient_id = ? AND id_json = ? " +
+        `RETURNING ${ITEM_COLUMNS}`,
+      targetAgentId,
+      seq,
+      predecessorAgentId,
+      row.id_json,
+    );
+    if (updated) {
+      migratedRecords.push(deserializeRow(updated));
+    }
+  }
+  sql.run(
+    "UPDATE agent_message_queue_recipients SET next_seq = ? WHERE recipient_id = ?",
+    nextSeq,
+    targetAgentId,
+  );
+  return migratedRecords;
+}
+
+function bindHandoffInTransaction(
+  sql: WriteSql,
+  input: BindHandoffStoreInput,
+): BindHandoffStoreResult {
+  const validationError = validateBindHandoffInput(input);
+  if (validationError) return validationError;
+  const { predecessorAgentId, successorAgentId, handoffId, epoch, boundAt, successorArchived } =
+    input;
+
+  const existingRow = sql.get<HandoffLinkRow>(
+    "SELECT predecessor_agent_id, successor_agent_id, handoff_id, epoch, bound_at " +
+      "FROM agent_handoff_links WHERE predecessor_agent_id = ?",
+    predecessorAgentId,
+  );
+  if (existingRow) {
+    const existing = deserializeHandoffLink(existingRow);
+    const sameBinding =
+      existing.successorAgentId === successorAgentId &&
+      existing.handoffId === handoffId &&
+      (epoch === null || existing.epoch === epoch);
+    if (!sameBinding) {
+      return {
+        ok: false,
+        errorCode: "HANDOFF_CONFLICT",
+        alreadyBoundTo: existing.successorAgentId,
+        error: `Predecessor ${predecessorAgentId} is already bound to ${existing.successorAgentId}`,
+      };
+    }
+    const targetResolution = resolveHandoffTargetInTx(sql, existing.successorAgentId);
+    if (
+      hasMigrationFingerprintConflict(sql, predecessorAgentId, targetResolution.resolvedAgentId)
+    ) {
+      return {
+        ok: false,
+        errorCode: "INVALID_HANDOFF",
+        error: "Queued message fingerprint conflict on successor",
+      };
+    }
+    const migratedRecords = migrateQueuedItemsInTx(
+      sql,
+      predecessorAgentId,
+      targetResolution.resolvedAgentId,
+    );
+    return {
+      ok: true,
+      predecessorAgentId: existing.predecessorAgentId,
+      successorAgentId: existing.successorAgentId,
+      targetAgentId: targetResolution.resolvedAgentId,
+      handoffId: existing.handoffId,
+      epoch: existing.epoch,
+      boundAt: existing.boundAt,
+      idempotent: true,
+      migratedRecords,
+    };
+  }
+
+  if (successorArchived === true) {
+    return {
+      ok: false,
+      errorCode: "INVALID_HANDOFF",
+      error: `Successor agent ${successorAgentId} is archived`,
+    };
+  }
+
+  let outgoingResolution: HandoffTargetResolution;
+  try {
+    outgoingResolution = resolveHandoffTargetInTx(sql, successorAgentId);
+  } catch {
+    return {
+      ok: false,
+      errorCode: "HANDOFF_CYCLE",
+      error: "Existing successor handoff chain contains a cycle or exceeds depth limit",
+    };
+  }
+  if (outgoingResolution.chain.includes(predecessorAgentId)) {
+    return {
+      ok: false,
+      errorCode: "HANDOFF_CYCLE",
+      error: `Binding ${predecessorAgentId} -> ${successorAgentId} creates a cycle`,
+    };
+  }
+  const incomingHops = computeIncomingHandoffDepth(sql, predecessorAgentId);
+  if (incomingHops + 1 + outgoingResolution.hopCount > MAX_HANDOFF_HOPS) {
+    return {
+      ok: false,
+      errorCode: "HANDOFF_CYCLE",
+      error: `Binding ${predecessorAgentId} -> ${successorAgentId} exceeds max handoff depth (${MAX_HANDOFF_HOPS})`,
+    };
+  }
+
+  const targetAgentId = outgoingResolution.resolvedAgentId;
+  if (hasMigrationFingerprintConflict(sql, predecessorAgentId, targetAgentId)) {
+    return {
+      ok: false,
+      errorCode: "INVALID_HANDOFF",
+      error: "Queued message fingerprint conflict on successor",
+    };
+  }
+
+  sql.run(
+    "INSERT INTO agent_handoff_links " +
+      "(predecessor_agent_id, successor_agent_id, handoff_id, epoch, bound_at) " +
+      "VALUES (?, ?, ?, ?, ?)",
+    predecessorAgentId,
+    successorAgentId,
+    handoffId,
+    epoch,
+    boundAt,
+  );
+  const migratedRecords = migrateQueuedItemsInTx(sql, predecessorAgentId, targetAgentId);
+  return {
+    ok: true,
+    predecessorAgentId,
+    successorAgentId,
+    targetAgentId,
+    handoffId,
+    epoch,
+    boundAt,
+    idempotent: false,
+    migratedRecords,
+  };
+}
+
 function enqueueInTransaction(input: {
   sql: WriteSql;
   message: EnqueueStoreInput;
 }): EnqueueStoreResult {
   const { sql, message } = input;
+  const resolved = resolveHandoffTargetInTx(sql, message.recipientId);
+  const effectiveRecipientId = resolved.resolvedAgentId;
+  const forwarding =
+    resolved.hopCount > 0
+      ? { forwardedFromAgentId: message.recipientId, hopCount: resolved.hopCount }
+      : {};
   const existingRow = sql.get<QueueItemRow>(
     `SELECT ${ITEM_COLUMNS} FROM agent_message_queue_items WHERE recipient_id = ? AND id_json = ?`,
-    message.recipientId,
+    effectiveRecipientId,
     encodeText(message.id),
   );
   if (existingRow) {
@@ -302,12 +620,12 @@ function enqueueInTransaction(input: {
     if (existing.fingerprint !== message.fingerprint) {
       return { status: "conflict" };
     }
-    return { status: "duplicate", record: existing };
+    return { status: "duplicate", record: existing, ...forwarding };
   }
 
   const countRow = sql.get<{ count: number }>(
     "SELECT COUNT(*) AS count FROM agent_message_queue_items WHERE recipient_id = ?",
-    message.recipientId,
+    effectiveRecipientId,
   );
   if ((countRow?.count ?? 0) >= MAX_AGENT_QUEUE_DEPTH) {
     return { status: "full", limit: MAX_AGENT_QUEUE_DEPTH };
@@ -315,19 +633,25 @@ function enqueueInTransaction(input: {
 
   const { seq, nextSeq } = allocateSequence({
     sql,
-    recipientId: message.recipientId,
+    recipientId: effectiveRecipientId,
     insertBeforeId: message.insertBeforeId,
   });
   sql.run(
     "INSERT INTO agent_message_queue_recipients (recipient_id, next_seq) VALUES (?, ?) " +
       "ON CONFLICT (recipient_id) DO UPDATE SET next_seq = excluded.next_seq",
-    message.recipientId,
+    effectiveRecipientId,
     nextSeq,
   );
 
-  const record = buildInsertedRecord({ message, seq });
+  const record = buildInsertedRecord({
+    message:
+      effectiveRecipientId === message.recipientId
+        ? message
+        : { ...message, recipientId: effectiveRecipientId },
+    seq,
+  });
   insertQueueRow({ sql, record });
-  return { status: "inserted", record };
+  return { status: "inserted", record, ...forwarding };
 }
 
 /**
@@ -587,6 +911,56 @@ export function createSqliteAgentMessageQueueStore(
         }
         sql.run("DELETE FROM agent_message_queue_items WHERE recipient_id = ?", recipientId);
         return rows.map(deserializeRow);
+      });
+    },
+
+    async bindHandoff(input: BindHandoffStoreInput): Promise<BindHandoffStoreResult> {
+      return database.write((sql) => bindHandoffInTransaction(sql, input));
+    },
+
+    async getHandoffLink(predecessorAgentId: string): Promise<HandoffLinkRecord | null> {
+      return database.read((sql) => {
+        const row = sql.get<HandoffLinkRow>(
+          "SELECT predecessor_agent_id, successor_agent_id, handoff_id, epoch, bound_at " +
+            "FROM agent_handoff_links WHERE predecessor_agent_id = ?",
+          predecessorAgentId,
+        );
+        return row ? deserializeHandoffLink(row) : null;
+      });
+    },
+
+    async listHandoffLinks(): Promise<HandoffLinkRecord[]> {
+      return database.read((sql) => {
+        const rows = sql.all<HandoffLinkRow>(
+          "SELECT predecessor_agent_id, successor_agent_id, handoff_id, epoch, bound_at " +
+            "FROM agent_handoff_links ORDER BY predecessor_agent_id ASC",
+        );
+        return rows.map(deserializeHandoffLink);
+      });
+    },
+
+    async resolveHandoffTarget(agentId: string): Promise<HandoffTargetResolution> {
+      return database.read((sql) => resolveHandoffTargetInTx(sql, agentId));
+    },
+
+    async migrateQueuedForBoundPredecessor(
+      predecessorAgentId: string,
+    ): Promise<{ targetAgentId: string; migratedRecords: PersistedQueuedMessage[] } | null> {
+      assertValidRecipientId(predecessorAgentId);
+      return database.write((sql) => {
+        const resolved = resolveHandoffTargetInTx(sql, predecessorAgentId);
+        if (resolved.hopCount === 0) {
+          return null;
+        }
+        if (hasMigrationFingerprintConflict(sql, predecessorAgentId, resolved.resolvedAgentId)) {
+          throw new Error("handoff_migration_fingerprint_conflict");
+        }
+        const migratedRecords = migrateQueuedItemsInTx(
+          sql,
+          predecessorAgentId,
+          resolved.resolvedAgentId,
+        );
+        return { targetAgentId: resolved.resolvedAgentId, migratedRecords };
       });
     },
   };

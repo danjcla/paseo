@@ -4165,4 +4165,87 @@ describe("ScheduleService", () => {
     expect(await service.completeForAgent(agentId)).toBe(1);
     expect(await service.completeForAgent(agentId)).toBe(0);
   });
+
+  test("preserves and redirects agent-targeted schedules across handoff bind and predecessor archive", async () => {
+    const predId = "44444444-4444-4444-8444-444444444444";
+    const succId = "55555555-5555-4555-8555-555555555555";
+    await agentStorage.upsert({
+      id: predId,
+      provider: "codex",
+      cwd: tempDir,
+      modeId: "default",
+      model: null,
+      thinkingOptionId: null,
+      title: "Pred",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: "2026-01-01T00:00:30.000Z",
+      labels: {},
+    } as never);
+    await agentStorage.upsert({
+      id: succId,
+      provider: "codex",
+      cwd: tempDir,
+      modeId: "default",
+      model: null,
+      thinkingOptionId: null,
+      title: "Succ",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: null,
+      labels: {},
+    } as never);
+
+    let bound = true;
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      resolveHandoffTarget: async (id) =>
+        bound && id === predId
+          ? {
+              requestedAgentId: predId,
+              resolvedAgentId: succId,
+              forwardedFromAgentId: predId,
+              hopCount: 1,
+              chain: [predId, succId],
+            }
+          : { requestedAgentId: id, resolvedAgentId: id, hopCount: 0, chain: [id] },
+    });
+
+    const created = await service.create({
+      prompt: "check status",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: { type: "agent", agentId: predId },
+    });
+
+    // Startup sweep keeps schedule active because bound successor is active.
+    await service.recover();
+    expect((await service.inspect(created.id)).status).toBe("active");
+
+    // Archiving pred does not complete schedule while succ is active.
+    expect(await service.completeForAgent(predId)).toBe(0);
+    expect((await service.inspect(created.id)).status).toBe("active");
+
+    // Archiving terminal succ completes the schedule.
+    await agentStorage.upsert({
+      id: succId,
+      provider: "codex",
+      cwd: tempDir,
+      modeId: "default",
+      model: null,
+      thinkingOptionId: null,
+      title: "Succ",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:01:00.000Z",
+      archivedAt: "2026-01-01T00:01:00.000Z",
+      labels: {},
+    } as never);
+    expect(await service.completeForAgent(succId)).toBe(1);
+    expect((await service.inspect(created.id)).status).toBe("completed");
+    bound = false;
+    await service.stop();
+  });
 });

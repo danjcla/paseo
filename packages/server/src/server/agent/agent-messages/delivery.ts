@@ -47,10 +47,15 @@ import {
   resolveMaxQueueWaitMs,
 } from "./soft-steer.js";
 import {
+  MAX_HANDOFF_HOPS,
   toQueuedSenderFromIdentity,
   toUserMessageAuthor,
   type AgentMessageQueueStore,
+  type BindHandoffStoreInput,
+  type BindHandoffStoreResult,
   type EnqueueStoreInput,
+  type HandoffLinkRecord,
+  type HandoffTargetResolution,
   type PersistedQueuedMessage,
   type PromptCallerIdentity,
   type QueuedMessageSender,
@@ -107,6 +112,9 @@ export interface DispatchedAgentMessageReceipt {
   activeTurnBehavior: AgentMessageBehavior;
   /** What happened to the message. */
   guidance: string;
+  resolvedAgentId?: string;
+  forwardedFromAgentId?: string;
+  hopCount?: number;
   dispatched: Promise<PromptDispatchDisposition>;
 }
 export interface QueuedAgentMessageReceipt {
@@ -115,6 +123,9 @@ export interface QueuedAgentMessageReceipt {
   activeTurnBehavior: AgentMessageBehavior;
   /** What happens to the message, and how the sender can change it. */
   guidance: string;
+  resolvedAgentId?: string;
+  forwardedFromAgentId?: string;
+  hopCount?: number;
   dispatched: Promise<PromptDispatchDisposition>;
 }
 export type AgentMessageReceipt = DispatchedAgentMessageReceipt | QueuedAgentMessageReceipt;
@@ -124,24 +135,42 @@ export type ProjectedAgentMessageReceipt =
       messageId: string;
       activeTurnBehavior: AgentMessageBehavior;
       guidance: string;
+      resolvedAgentId?: string;
+      forwardedFromAgentId?: string;
+      hopCount?: number;
     }
   | {
       deliveryStatus: "queued";
       messageId: string;
       activeTurnBehavior: AgentMessageBehavior;
       guidance: string;
+      resolvedAgentId?: string;
+      forwardedFromAgentId?: string;
+      hopCount?: number;
     };
 
 /** Shared wire/tool projection for an observed agent message receipt. */
 export function projectAgentMessageReceipt(
   receipt: AgentMessageReceipt,
 ): ProjectedAgentMessageReceipt {
+  const forwarding =
+    receipt.hopCount !== undefined &&
+    receipt.hopCount > 0 &&
+    receipt.resolvedAgentId &&
+    receipt.forwardedFromAgentId
+      ? {
+          resolvedAgentId: receipt.resolvedAgentId,
+          forwardedFromAgentId: receipt.forwardedFromAgentId,
+          hopCount: receipt.hopCount,
+        }
+      : {};
   if (receipt.status === "queued") {
     return {
       deliveryStatus: "queued",
       messageId: receipt.messageId,
       activeTurnBehavior: receipt.activeTurnBehavior,
       guidance: receipt.guidance,
+      ...forwarding,
     };
   }
   return {
@@ -149,6 +178,7 @@ export function projectAgentMessageReceipt(
     messageId: receipt.messageId,
     activeTurnBehavior: receipt.activeTurnBehavior,
     guidance: receipt.guidance,
+    ...forwarding,
   };
 }
 
@@ -197,6 +227,12 @@ interface Admitted extends QueuedContent {
   saved: Promise<void>;
   /** In-flight immediate dispatch attempt shared by concurrent idempotent retries. */
   immediateAttempt: Promise<AgentMessageReceipt> | null;
+  /** Present when ingress or handoff migration redirected this message across a handoff link. */
+  forwarding?: {
+    resolvedAgentId: string;
+    forwardedFromAgentId: string;
+    hopCount: number;
+  };
   receipt: AgentMessageReceipt;
   resolve(disposition: PromptDispatchDisposition): void;
   reject(error: unknown): void;
@@ -447,6 +483,22 @@ export interface AgentMessageDelivery {
   pendingMessageSources(recipientId: string): Array<AgentPromptSource | null>;
   /** Message IDs whose durable clear failed and still require startup purge. */
   unclearedMessageIds(recipientId: string): string[];
+  /** Atomically bind predecessor -> successor and migrate queued (including held) items. */
+  bindHandoff(
+    input: Omit<BindHandoffStoreInput, "boundAt"> & { boundAt?: string },
+  ): Promise<BindHandoffStoreResult>;
+  /** Direct handoff link for `predecessorAgentId`, if bound. */
+  getHandoffLink(predecessorAgentId: string): Promise<HandoffLinkRecord | null>;
+  /** Follow durable handoff links up to `MAX_HANDOFF_HOPS` with cycle detection. */
+  resolveHandoffTarget(agentId: string): Promise<HandoffTargetResolution>;
+  /** Migrate any remaining `queued` rows on a bound predecessor into its resolved successor. */
+  migrateQueuedForBoundPredecessor(
+    predecessorAgentId: string,
+  ): Promise<{ targetAgentId: string; migratedRecords: PersistedQueuedMessage[] } | null>;
+  /** Guard check for archiving `agentId` without `force: true`. */
+  getArchiveQueueGuard(
+    agentId: string,
+  ): Promise<{ boundSuccessorId: string | null; undeliveredCount: number }>;
   /** Remove matching messages that the queue still owns before dispatcher handoff. */
   withdrawPending(recipientId: string, matches: (source: AgentPromptSource) => boolean): number;
   /** The recipient's saved queue changed. */
@@ -701,6 +753,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       return () => clearTimeout(timer);
     });
   const inboxes = new Map<string, Inbox>();
+  const handoffLinks = new Map<string, string>();
   const unclearedIds = new Map<string, Set<string>>();
   const releasing = new Map<string, Promise<void>>();
   const pendingPromotions = new Set<string>();
@@ -1119,6 +1172,150 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     }
   }
 
+  function adoptMigratedRecord(
+    predecessorAgentId: string,
+    targetAgentId: string,
+    record: PersistedQueuedMessage,
+    predInbox: Inbox | undefined,
+    targetInbox: Inbox,
+    targetIds: Set<string>,
+  ): boolean {
+    const existingIdx = predInbox?.messages.findIndex((entry) => entry.id === record.id) ?? -1;
+    if (predInbox && existingIdx >= 0) {
+      const [movedItem] = predInbox.messages.splice(existingIdx, 1) as [Admitted];
+      const origFrom = movedItem.forwarding?.forwardedFromAgentId ?? predecessorAgentId;
+      const prevHops = movedItem.forwarding?.hopCount ?? 0;
+      movedItem.recipientId = targetAgentId;
+      movedItem.held = false;
+      movedItem.retryCoolingDown = false;
+      movedItem.persisted = true;
+      movedItem.forwarding = {
+        resolvedAgentId: targetAgentId,
+        forwardedFromAgentId: origFrom,
+        hopCount: prevHops + 1,
+      };
+      movedItem.receipt = withForwarding(movedItem, movedItem.receipt);
+      if (targetIds.has(movedItem.id)) return false;
+      targetInbox.messages.push(movedItem);
+      targetIds.add(movedItem.id);
+      return true;
+    }
+    if (targetIds.has(record.id)) return false;
+    const { seq: _seq, state: _state, dispatchAttemptedAt: _at, ...content } = record;
+    const item = createAdmitted(
+      { ...content, recipientId: targetAgentId },
+      { urgency: record.urgency, held: false, requestedBehavior: record.urgency ?? "queue" },
+      receiptFor(targetAgentId, record.urgency ?? "queue", record.source),
+    );
+    item.persisted = true;
+    item.forwarding = {
+      resolvedAgentId: targetAgentId,
+      forwardedFromAgentId: predecessorAgentId,
+      hopCount: 1,
+    };
+    item.receipt = withForwarding(item, item.receipt);
+    targetInbox.messages.push(item);
+    targetIds.add(item.id);
+    return true;
+  }
+
+  function moveMigratedRecordsToInbox(
+    predecessorAgentId: string,
+    targetAgentId: string,
+    migratedRecords: readonly PersistedQueuedMessage[],
+  ): void {
+    if (predecessorAgentId === targetAgentId || migratedRecords.length === 0) return;
+    const predInbox = inboxes.get(predecessorAgentId);
+    const targetInbox = inboxes.get(targetAgentId) ?? emptyInbox();
+    const targetIds = new Set(targetInbox.messages.map((entry) => entry.id));
+    let movedAny = false;
+    for (const record of migratedRecords) {
+      if (
+        adoptMigratedRecord(
+          predecessorAgentId,
+          targetAgentId,
+          record,
+          predInbox,
+          targetInbox,
+          targetIds,
+        )
+      ) {
+        movedAny = true;
+      }
+    }
+    if (predInbox && predInbox.messages.length === 0) {
+      retire(predecessorAgentId, predInbox);
+    }
+    notifyIfFollowUpCleared(predecessorAgentId);
+    if (!movedAny) return;
+    inboxes.set(targetAgentId, targetInbox);
+    targetInbox.phase = "waiting";
+    changed(predecessorAgentId);
+    changed(targetAgentId);
+    if (!closed && !targetInbox.restoring) {
+      attempt(targetAgentId);
+      scheduleSoftSteer(targetAgentId, targetInbox);
+    }
+  }
+
+  function relocateRedirectedItem(
+    item: Admitted,
+    fromRecipientId: string,
+    toRecipientId: string,
+    hopDelta: number,
+  ): void {
+    if (fromRecipientId === toRecipientId) return;
+    const fromInbox = inboxes.get(fromRecipientId);
+    const idx = fromInbox?.messages.indexOf(item) ?? -1;
+    if (fromInbox && idx >= 0) {
+      fromInbox.messages.splice(idx, 1);
+      if (fromInbox.messages.length === 0) {
+        retire(fromRecipientId, fromInbox);
+      }
+    }
+    const origFrom = item.forwarding?.forwardedFromAgentId ?? fromRecipientId;
+    const totalHops = (item.forwarding?.hopCount ?? 0) + Math.max(1, hopDelta);
+    item.recipientId = toRecipientId;
+    item.held = false;
+    item.retryCoolingDown = false;
+    item.forwarding = {
+      resolvedAgentId: toRecipientId,
+      forwardedFromAgentId: origFrom,
+      hopCount: totalHops,
+    };
+    item.receipt = withForwarding(item, item.receipt);
+    const targetInbox = inboxes.get(toRecipientId) ?? emptyInbox();
+    if (!targetInbox.messages.some((entry) => entry.id === item.id)) {
+      targetInbox.messages.push(item);
+    }
+    inboxes.set(toRecipientId, targetInbox);
+    targetInbox.phase = "waiting";
+    notifyIfFollowUpCleared(fromRecipientId);
+    changed(fromRecipientId);
+    changed(toRecipientId);
+    if (!closed && !targetInbox.restoring) {
+      attempt(toRecipientId);
+      scheduleSoftSteer(toRecipientId, targetInbox);
+    }
+  }
+
+  function resolveHandoffTargetSync(startAgentId: string): {
+    resolvedAgentId: string;
+    hopCount: number;
+  } {
+    const visited = new Set<string>([startAgentId]);
+    let current = startAgentId;
+    let hopCount = 0;
+    while (hopCount < MAX_HANDOFF_HOPS) {
+      const next = handoffLinks.get(current);
+      if (!next || visited.has(next)) break;
+      visited.add(next);
+      current = next;
+      hopCount += 1;
+    }
+    return { resolvedAgentId: current, hopCount };
+  }
+
   /** A dispatch that did not happen leaves its messages queued, each still in its place. */
   async function handBack(recipientId: string, messages: Admitted[]): Promise<void> {
     if (!messages.length) return;
@@ -1126,10 +1323,29 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const reverted = write(store.revertDispatching(recipientId, ids), recipientId, ids);
     for (const message of messages) if (message.state === "claimed") message.state = "queued";
     await reverted;
+    if (!handoffLinks.has(recipientId)) return;
+    try {
+      const migrated = await store.migrateQueuedForBoundPredecessor(recipientId);
+      if (migrated && migrated.migratedRecords.length > 0) {
+        moveMigratedRecordsToInbox(recipientId, migrated.targetAgentId, migrated.migratedRecords);
+      }
+    } catch (error) {
+      report(error, recipientId, ids);
+    }
   }
 
   function completionKey(recipientId: string, id: string): string {
     return `${recipientId}\0${id}`;
+  }
+
+  function withForwarding<R extends AgentMessageReceipt>(item: Admitted, receipt: R): R {
+    if (!item.forwarding || item.forwarding.hopCount <= 0) return receipt;
+    return {
+      ...receipt,
+      resolvedAgentId: item.forwarding.resolvedAgentId,
+      forwardedFromAgentId: item.forwarding.forwardedFromAgentId,
+      hopCount: item.forwarding.hopCount,
+    };
   }
 
   function dispatchedReceiptFor(
@@ -1141,7 +1357,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       disposition === "steered"
         ? "steer"
         : (completion.activeTurnBehavior ?? message.urgency ?? message.requestedBehavior);
-    return {
+    return withForwarding(message, {
       status: "dispatched",
       disposition,
       messageId: message.id,
@@ -1153,7 +1369,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         interruptedRunningTurn: completion.interruptedRunningTurn,
       }),
       dispatched: message.receipt.dispatched,
-    };
+    });
   }
 
   function describeQueuedMessage(
@@ -1188,12 +1404,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     message: Admitted,
     options: { reason: QueuedMessageReason; activeTurnBehavior: AgentMessageBehavior },
   ): Extract<AgentMessageReceipt, { status: "queued" }> {
-    return {
+    return withForwarding(message, {
       status: "queued",
       messageId: message.id,
       ...describeQueuedMessage(message.recipientId, message.source, options),
       dispatched: message.receipt.dispatched,
-    };
+    });
   }
 
   function overrideQueuedReceipt(
@@ -1528,9 +1744,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
   ): Promise<void> {
     for (;;) {
-      const prepared = await prepare(recipientId, batch);
+      const owned = batch.filter((message) => message.recipientId === recipientId);
+      const prepared = await prepare(recipientId, owned);
       if (!prepared.length || stopped() || closed || isProviderFailed(recipientId)) return;
-      const dispatching = await markDispatching(recipientId, prepared);
+      const stillOwned = prepared.filter(({ message }) => message.recipientId === recipientId);
+      if (!stillOwned.length) return;
+      const dispatching = await markDispatching(recipientId, stillOwned);
       if (!dispatching.length) return;
       const messages = messagesOf(dispatching);
       if (stopped() || closed || isProviderFailed(recipientId)) {
@@ -1979,6 +2198,31 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return describeQueuedMessage(recipientId, source, { reason: "queued", activeTurnBehavior });
   }
 
+  function handleSavedStoreResult(
+    item: Admitted,
+    recipientId: string,
+    result: Awaited<ReturnType<AgentMessageQueueStore["enqueue"]>>,
+  ): void {
+    if (result.status === "conflict") throw new Error("agent_request_key_conflict");
+    if (result.status === "full")
+      throw new Error(`Agent ${recipientId} already has ${result.limit} queued messages`);
+    item.persisted = true;
+    const actualRecipientId = result.record.recipientId;
+    if (actualRecipientId !== recipientId) {
+      relocateRedirectedItem(item, recipientId, actualRecipientId, result.hopCount ?? 1);
+    }
+    if (isWithdrawn(item)) {
+      // Withdrawn while an async store.enqueue was in flight; clean up so it cannot replay.
+      void write(store.remove(actualRecipientId, [item.id]), actualRecipientId, [item.id]);
+      return;
+    }
+    // A dispatch the store never saw removed already reached the recipient.
+    if (result.status === "duplicate" && result.record.state === "dispatching") {
+      claim(item, "turn_started", { interruptedRunningTurn: false });
+    }
+    changed(actualRecipientId);
+  }
+
   /** The store is called before this first yields (unless lazy attachments resolve first). */
   async function save(
     item: Admitted,
@@ -2022,20 +2266,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         held: item.held,
         ...(storeInsertBeforeId ? { insertBeforeId: storeInsertBeforeId } : {}),
       });
-      if (result.status === "conflict") throw new Error("agent_request_key_conflict");
-      if (result.status === "full")
-        throw new Error(`Agent ${recipientId} already has ${result.limit} queued messages`);
-      item.persisted = true;
-      if (isWithdrawn(item)) {
-        // Withdrawn while an async store.enqueue was in flight; clean up so it cannot replay.
-        void write(store.remove(recipientId, [id]), recipientId, [id]);
-        return;
-      }
-      // A dispatch the store never saw removed already reached the recipient.
-      if (result.status === "duplicate" && result.record.state === "dispatching") {
-        claim(item, "turn_started", { interruptedRunningTurn: false });
-      }
-      changed(recipientId);
+      handleSavedStoreResult(item, recipientId, result);
     } catch (error) {
       fail(item, error);
       throw error;
@@ -2523,6 +2754,36 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return item;
   }
 
+  async function finalizeEnqueuedReceipt(
+    item: Admitted,
+    admitted: ReturnType<typeof admit>,
+    effectiveRecipientId: string,
+    skipImmediateWait: boolean | undefined,
+  ): Promise<AgentMessageReceipt> {
+    const finalRecipientId = item.recipientId;
+    announceEnqueued(finalRecipientId, item.id, item.source);
+    const asksForTurn = isRequest(item.source) && !isOwnCommand(item);
+    const released = asksForTurn ? takeOver(finalRecipientId) : null;
+    if (isDispatched(item)) {
+      return item.receipt;
+    }
+    const stayedOnRecipient = finalRecipientId === effectiveRecipientId;
+    if (!skipImmediateWait && admitted.kind === "restoring" && released && stayedOnRecipient) {
+      // It was held for the resume it has just replaced, so it goes now.
+      startImmediateAttempt(item, released);
+    } else if (admitted.kind === "restoring" && stayedOnRecipient) {
+      const receipt = queuedReceiptFor(item, {
+        reason: "restoring",
+        activeTurnBehavior: "queue",
+      });
+      item.receipt = receipt;
+      return receipt;
+    }
+    return !skipImmediateWait && item.immediateAttempt && stayedOnRecipient
+      ? await item.immediateAttempt
+      : item.receipt;
+  }
+
   async function enqueueMessage(
     message: Message,
     options: {
@@ -2532,17 +2793,31 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     } = {},
   ): Promise<AgentMessageReceipt> {
     if (closed) throw new Error("Agent message delivery is closed");
-    const { recipientId, fingerprint } = message;
+    const { fingerprint } = message;
     const { insertBeforeId, resolveAttachments, skipImmediateWait } = options;
     const attachments = [...(message.attachments ?? [])];
     if (!message.text.trim() && !attachments.length && !resolveAttachments) {
       throw new Error("Agent message is empty");
     }
+    const preResolved = resolveHandoffTargetSync(message.recipientId);
+    const effectiveRecipientId = preResolved.resolvedAgentId;
     const id = message.messageId ?? randomUUID();
-    const duplicate = findDuplicate(recipientId, id, fingerprint);
+    const duplicate = findDuplicate(effectiveRecipientId, id, fingerprint);
     if (duplicate) return await awaitDuplicate(duplicate);
 
-    const item = buildAdmittedItem(message, id, attachments);
+    const item = buildAdmittedItem(
+      { ...message, recipientId: effectiveRecipientId },
+      id,
+      attachments,
+    );
+    if (preResolved.hopCount > 0) {
+      item.forwarding = {
+        resolvedAgentId: effectiveRecipientId,
+        forwardedFromAgentId: message.recipientId,
+        hopCount: preResolved.hopCount,
+      };
+      item.receipt = withForwarding(item, item.receipt);
+    }
     const admitted = admit(item, insertBeforeId);
     item.saved = save(item, insertBeforeId, resolveAttachments);
     item.saved.catch(() => undefined);
@@ -2550,24 +2825,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       startImmediateAttempt(item, admitted.done);
     }
     await item.saved;
-    announceEnqueued(recipientId, id, item.source);
-    const asksForTurn = isRequest(item.source) && !isOwnCommand(item);
-    const released = asksForTurn ? takeOver(recipientId) : null;
-    if (isDispatched(item)) {
-      return item.receipt;
-    }
-    if (!skipImmediateWait && admitted.kind === "restoring" && released) {
-      // It was held for the resume it has just replaced, so it goes now.
-      startImmediateAttempt(item, released);
-    } else if (admitted.kind === "restoring") {
-      const receipt = queuedReceiptFor(item, {
-        reason: "restoring",
-        activeTurnBehavior: "queue",
-      });
-      item.receipt = receipt;
-      return receipt;
-    }
-    return !skipImmediateWait && item.immediateAttempt ? await item.immediateAttempt : item.receipt;
+    return finalizeEnqueuedReceipt(item, admitted, effectiveRecipientId, skipImmediateWait);
   }
 
   function queuedBehindCurrentProvider(
@@ -2605,8 +2863,112 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     );
   }
 
+  async function recoverBoundInactiveRecipient(
+    recipientId: string,
+    records: PersistedQueuedMessage[],
+    restoreQueues: Map<string, PersistedQueuedMessage[]>,
+  ): Promise<boolean> {
+    const resolved = await store.resolveHandoffTarget(recipientId);
+    if (resolved.hopCount === 0) return false;
+    const targetStatus = (await dependencies.recipientStatus?.(resolved.resolvedAgentId)) ?? {
+      status: "active" as const,
+    };
+    if (targetStatus.status !== "active") return false;
+    const dispatching = records.filter((record) => record.state === "dispatching");
+    let submitted = new Set<string>();
+    if (dispatching.length > 0 && dependencies.readDeliveryEvidence) {
+      try {
+        const keys = deliveryKeys(dispatching.map((record) => record.id));
+        const evidence = await dependencies.readDeliveryEvidence(recipientId, keys);
+        submitted = findSubmitted(evidence, dispatching);
+      } catch (error) {
+        report(
+          error,
+          recipientId,
+          dispatching.map((record) => record.id),
+        );
+        return true;
+      }
+    }
+    const delivered = dispatching.filter((record) => submitted.has(record.id));
+    const deliveredIds: string[] = [];
+    for (const record of delivered) {
+      try {
+        await dependencies.onDelivered?.(record);
+        deliveredIds.push(record.id);
+      } catch (error) {
+        report(error, recipientId, [record.id]);
+      }
+    }
+    if (deliveredIds.length > 0) {
+      await store.remove(recipientId, deliveredIds);
+    }
+    const unsubmittedIds = dispatching
+      .filter((record) => !submitted.has(record.id))
+      .map((record) => record.id);
+    if (unsubmittedIds.length > 0) {
+      await store.revertDispatching(recipientId, unsubmittedIds);
+    }
+    const migrated = await store.migrateQueuedForBoundPredecessor(recipientId);
+    if (migrated && migrated.migratedRecords.length > 0) {
+      const targetRecords = restoreQueues.get(migrated.targetAgentId) ?? [];
+      targetRecords.push(...migrated.migratedRecords);
+      restoreQueues.set(migrated.targetAgentId, targetRecords);
+    }
+    return true;
+  }
+
+  async function purgeAndRestoreRecipient(
+    recipientId: string,
+    records: PersistedQueuedMessage[],
+    recipient: { status: "active" | "archived" | "deleted"; clearedMessageIds?: readonly string[] },
+    restoreQueues: Map<string, PersistedQueuedMessage[]>,
+  ): Promise<void> {
+    const clearedIds =
+      recipient.status === "deleted" || !recipient.clearedMessageIds?.length
+        ? null
+        : new Set(recipient.clearedMessageIds);
+    const purged = records.filter(
+      (record) =>
+        recipient.status === "deleted" ||
+        (clearedIds !== null && clearedIds.has(record.id)) ||
+        (recipient.status === "archived" && !record.unarchive),
+    );
+    const archivedDispatching =
+      recipient.status === "archived"
+        ? purged.filter((record) => record.state === "dispatching")
+        : [];
+    const immediatePurged = purged.filter((record) => !archivedDispatching.includes(record));
+    if (immediatePurged.length) {
+      const purgedIds = immediatePurged.map((record) => record.id);
+      await store.remove(recipientId, purgedIds);
+      if (clearedIds !== null) {
+        const removedClearedIds = purgedIds.filter((id) => clearedIds.has(id));
+        if (removedClearedIds.length) {
+          await dependencies.onClearedMessageIdsPurged?.(recipientId, removedClearedIds);
+        }
+      }
+      const reason = recipient.status === "deleted" ? "deleted" : "archived";
+      for (const record of immediatePurged) {
+        await announceWithdrawn(recipientId, record.id, reason, record.source, {
+          alreadyAnnounced: clearedIds !== null && clearedIds.has(record.id),
+        });
+      }
+    }
+    await reconcileArchived(recipientId, archivedDispatching, clearedIds);
+    const remaining = records.filter((record) => !purged.includes(record));
+    if (remaining.length) {
+      const existing = restoreQueues.get(recipientId) ?? [];
+      existing.push(...remaining);
+      restoreQueues.set(recipientId, existing);
+    }
+  }
+
   return {
     async start({ waitForResume } = {}) {
+      for (const link of await store.listHandoffLinks()) {
+        handoffLinks.set(link.predecessorAgentId, link.successorAgentId);
+      }
       const queues = new Map<string, PersistedQueuedMessage[]>();
       for (const record of await store.listAll()) {
         const queue = queues.get(record.recipientId) ?? [];
@@ -2616,46 +2978,22 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         );
         queues.set(record.recipientId, queue);
       }
-      for (const [recipientId, records] of queues) {
+      const restoreQueues = new Map<string, PersistedQueuedMessage[]>();
+      for (const recipientId of Array.from(queues.keys())) {
+        const records = queues.get(recipientId)!;
         const recipient = (await dependencies.recipientStatus?.(recipientId)) ?? {
           status: "active" as const,
         };
-        const clearedIds =
-          recipient.status === "deleted" || !recipient.clearedMessageIds?.length
-            ? null
-            : new Set(recipient.clearedMessageIds);
-        const purged = records.filter(
-          (record) =>
-            recipient.status === "deleted" ||
-            (clearedIds !== null && clearedIds.has(record.id)) ||
-            (recipient.status === "archived" && !record.unarchive),
-        );
-        const archivedDispatching =
-          recipient.status === "archived"
-            ? purged.filter((record) => record.state === "dispatching")
-            : [];
-        const immediatePurged = purged.filter((record) => !archivedDispatching.includes(record));
-        if (immediatePurged.length) {
-          const purgedIds = immediatePurged.map((record) => record.id);
-          await store.remove(recipientId, purgedIds);
-          if (clearedIds !== null) {
-            const removedClearedIds = purgedIds.filter((id) => clearedIds.has(id));
-            if (removedClearedIds.length) {
-              await dependencies.onClearedMessageIdsPurged?.(recipientId, removedClearedIds);
-            }
-          }
-          const reason = recipient.status === "deleted" ? "deleted" : "archived";
-          for (const record of immediatePurged)
-            await announceWithdrawn(recipientId, record.id, reason, record.source, {
-              alreadyAnnounced: clearedIds !== null && clearedIds.has(record.id),
-            });
+        if (
+          recipient.status !== "active" &&
+          (await recoverBoundInactiveRecipient(recipientId, records, restoreQueues))
+        ) {
+          continue;
         }
-        await reconcileArchived(recipientId, archivedDispatching, clearedIds);
-        restore(
-          recipientId,
-          records.filter((record) => !purged.includes(record)),
-          waitForResume,
-        );
+        await purgeAndRestoreRecipient(recipientId, records, recipient, restoreQueues);
+      }
+      for (const [targetId, targetRecords] of restoreQueues) {
+        restore(targetId, targetRecords, waitForResume);
       }
     },
     enqueue(message) {
@@ -2665,11 +3003,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       direct: DirectPrompt,
       send: (joined: JoinedPrompt) => Promise<Result>,
     ): Promise<DirectSendResult<Result>> {
-      const { recipientId } = direct;
+      const preResolved = resolveHandoffTargetSync(direct.recipientId);
+      const recipientId = preResolved.resolvedAgentId;
+      const resolvedDirect: DirectPrompt =
+        recipientId === direct.recipientId ? direct : { ...direct, recipientId };
       // A retried direct send whose earlier attempt was queued must return that queued entry
       // rather than duplicating or interrupting the turn ahead of it.
-      if (direct.messageId) {
-        const duplicate = findDuplicate(recipientId, direct.messageId, direct.fingerprint);
+      if (resolvedDirect.messageId) {
+        const duplicate = findDuplicate(
+          recipientId,
+          resolvedDirect.messageId,
+          resolvedDirect.fingerprint,
+        );
         if (duplicate) {
           return toDirectReceiptResult(await awaitDuplicate(duplicate));
         }
@@ -2681,9 +3026,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         Boolean(inboxes.get(recipientId)?.messages.some((message) => message.held));
       // A direct provider switch must not move queued messages meant for the current provider
       // onto the target provider, so queue it right after them and release them first.
-      const boundary = queuedBehindCurrentProvider(direct);
+      const boundary = queuedBehindCurrentProvider(resolvedDirect);
       if (boundary) {
-        const receipt = await enqueueDirect({ direct, insertBeforeId: boundary.insertBeforeId });
+        const receipt = await enqueueDirect({
+          direct: resolvedDirect,
+          insertBeforeId: boundary.insertBeforeId,
+        });
         return toDirectReceiptResult(receipt);
       }
       return new Promise<DirectSendResult<Result>>((resolve, reject) => {
@@ -2691,22 +3039,22 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           let result: Result;
           let joined: JoinedPrompt;
           try {
-            const deferredBoundary = queuedBehindCurrentProvider(direct);
+            const deferredBoundary = queuedBehindCurrentProvider(resolvedDirect);
             if (deferredBoundary) {
               const receipt = await enqueueDirect({
-                direct,
+                direct: resolvedDirect,
                 insertBeforeId: deferredBoundary.insertBeforeId,
               });
               resolve(toDirectReceiptResult(receipt));
               return;
             }
-            joined = prepareDirectPrompt(direct);
+            joined = prepareDirectPrompt(resolvedDirect);
             result = await send(joined);
           } catch (error) {
             reject(error);
             return;
           }
-          if (!direct.resumesTurn && isRequest(direct.source)) {
+          if (!resolvedDirect.resumesTurn && isRequest(resolvedDirect.source)) {
             // Beside this step, so later operations do not wait for the turn to start.
             void takeOverOnceAccepted({
               prompt: joined.prompt,
@@ -2715,7 +3063,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
             });
           }
           resolve(result);
-          const mayReopenHeld = !direct.resumesTurn && !direct.source && !isCommand(direct.prompt);
+          const mayReopenHeld =
+            !resolvedDirect.resumesTurn &&
+            !resolvedDirect.source &&
+            !isCommand(resolvedDirect.prompt);
           if (mayReopenHeld && hasHeldMessages() && result.disposition === "turn_started") {
             try {
               await (dependencies.awaitStart?.(recipientId, result.started) ?? result.started);
@@ -2912,6 +3263,52 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
     unclearedMessageIds(recipientId) {
       return Array.from(unclearedIds.get(recipientId) ?? []);
+    },
+    async bindHandoff(input) {
+      const result = await store.bindHandoff({
+        ...input,
+        boundAt: input.boundAt ?? new Date().toISOString(),
+      });
+      if (result.ok) {
+        handoffLinks.set(result.predecessorAgentId, result.successorAgentId);
+        moveMigratedRecordsToInbox(
+          result.predecessorAgentId,
+          result.targetAgentId,
+          result.migratedRecords,
+        );
+      }
+      return result;
+    },
+    getHandoffLink(predecessorAgentId) {
+      return store.getHandoffLink(predecessorAgentId);
+    },
+    resolveHandoffTarget(agentId) {
+      return store.resolveHandoffTarget(agentId);
+    },
+    async migrateQueuedForBoundPredecessor(predecessorAgentId) {
+      const migrated = await store.migrateQueuedForBoundPredecessor(predecessorAgentId);
+      if (migrated && migrated.migratedRecords.length > 0) {
+        moveMigratedRecordsToInbox(
+          predecessorAgentId,
+          migrated.targetAgentId,
+          migrated.migratedRecords,
+        );
+      }
+      return migrated;
+    },
+    async getArchiveQueueGuard(agentId) {
+      const link = await store.getHandoffLink(agentId);
+      if (link) {
+        return { boundSuccessorId: link.successorAgentId, undeliveredCount: 0 };
+      }
+      const ids = new Set<string>();
+      for (const record of await store.listByRecipient(agentId)) {
+        ids.add(record.id);
+      }
+      for (const message of inboxes.get(agentId)?.messages ?? []) {
+        ids.add(message.id);
+      }
+      return { boundSuccessorId: null, undeliveredCount: ids.size };
     },
     withdrawPending(recipientId, matches) {
       const withdrawn = (inboxes.get(recipientId)?.messages ?? []).filter(
