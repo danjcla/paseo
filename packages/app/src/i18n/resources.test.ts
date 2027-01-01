@@ -366,6 +366,8 @@ describe("translation resources", () => {
 
     expect(matchingKeys).toEqual(
       [
+        "crossTabFind.matchCount",
+        "crossTabFind.matchCountTruncated",
         "desktop.daemon.status.pid",
         "devices.auth.hub",
         "devices.kind.hub",
