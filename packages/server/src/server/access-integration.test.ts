@@ -2103,4 +2103,133 @@ describe("daemon accounts & admission integration", () => {
       await owner.close();
     }
   }, 60_000);
+
+  test("keeps a routed child's narrower scope intact across parent scope updates and parent reconnect", async () => {
+    const home = await createTempDir("paseo-routed-narrow-scope-");
+    const daemon = await bootDaemon();
+    const treeDir = join(home, "tree");
+    const projectA = join(treeDir, "project-a");
+    const projectB = join(treeDir, "project-b");
+    const outsideDir = join(home, "outside");
+    await Promise.all([
+      mkdir(projectA, { recursive: true }),
+      mkdir(projectB, { recursive: true }),
+      mkdir(outsideDir, { recursive: true }),
+    ]);
+    await Promise.all([
+      writeFile(join(projectA, "a.txt"), "a"),
+      writeFile(join(projectB, "b.txt"), "b"),
+      writeFile(join(outsideDir, "outside.txt"), "outside"),
+    ]);
+
+    const owner = makeOwnerIpcClient(
+      daemon.ownerEndpoint!,
+      resolveDaemonVersion(import.meta.url),
+      "owner",
+    );
+    await owner.connect();
+
+    const listDir = (routed: Awaited<ReturnType<typeof openRoutedChannel>>, cwd: string) =>
+      routed.rpc({
+        type: "file_explorer_request",
+        cwd,
+        path: "",
+        mode: "list",
+      });
+    const expectDenied = async (
+      routed: Awaited<ReturnType<typeof openRoutedChannel>>,
+      cwd: string,
+    ) => {
+      const reply = await listDir(routed, cwd);
+      expect(reply.type).toBe("rpc_error");
+      expect(reply.payload.code).toBe("access_denied");
+    };
+
+    const parent = await openRawWsSession({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      hello: {
+        type: "hello",
+        protocolVersion: DAEMON_PROTOCOL_VERSION,
+        clientId: "cid_narrow_parent",
+        clientType: "browser",
+        capabilities: { [CLIENT_CAPS.ownedSubscriptions]: true },
+      },
+    });
+    let parentReconnect: Awaited<ReturnType<typeof openRawWsSession>> | undefined;
+
+    try {
+      const afterParent = await owner.listConnectedClients({ includeInternal: true });
+      const parentSessionId = afterParent.sessions.find((s) => !s.isCurrentSession)!.sessionId;
+
+      await owner.setAccessSessionScope(parentSessionId, { pathPrefixes: [treeDir] });
+      const routed = await openRoutedChannel(parent, "ch-narrow", "cid_narrow_child");
+      const afterRouted = await owner.listConnectedClients({ includeInternal: true });
+      const routedSessionId = afterRouted.sessions.find((s) => s.transport === "via")!.sessionId;
+
+      await owner.setAccessSessionScope(routedSessionId, { pathPrefixes: [projectA] });
+      expect((await listDir(routed, projectA)).type).toBe("file_explorer_response");
+      await expectDenied(routed, projectB);
+      await expectDenied(routed, outsideDir);
+
+      // Re-setting or widening the parent must not overwrite the child's narrower ceiling.
+      await owner.setAccessSessionScope(parentSessionId, { pathPrefixes: [treeDir] });
+      expect((await listDir(routed, projectA)).type).toBe("file_explorer_response");
+      await expectDenied(routed, projectB);
+      await expectDenied(routed, outsideDir);
+
+      await owner.setAccessSessionScope(parentSessionId, null);
+      expect((await listDir(routed, projectA)).type).toBe("file_explorer_response");
+      await expectDenied(routed, projectB);
+      await expectDenied(routed, outsideDir);
+
+      // Narrowing parent disjointly yields empty effective scope; restoring parent restores projectA only.
+      await owner.setAccessSessionScope(parentSessionId, { pathPrefixes: [projectB] });
+      await expectDenied(routed, projectA);
+      await expectDenied(routed, projectB);
+
+      await owner.setAccessSessionScope(parentSessionId, { pathPrefixes: [treeDir] });
+      expect((await listDir(routed, projectA)).type).toBe("file_explorer_response");
+      await expectDenied(routed, projectB);
+
+      // Resuming the routed child on the live parent (syncResumedConnectionIdentity) keeps its narrower ceiling.
+      const routedResumed = await openRoutedChannel(
+        parent,
+        "ch-narrow-resumed",
+        "cid_narrow_child",
+      );
+      const afterRoutedResume = await owner.listConnectedClients({ includeInternal: true });
+      expect(
+        afterRoutedResume.sessions.filter((s) => s.transport === "via").map((s) => s.sessionId),
+      ).toEqual([routedSessionId]);
+      expect((await listDir(routedResumed, projectA)).type).toBe("file_explorer_response");
+      await expectDenied(routedResumed, projectB);
+      await expectDenied(routedResumed, outsideDir);
+
+      // Parent reconnect closes the old host link while a fresh routed child still inherits parent's treeDir scope.
+      parentReconnect = await openRawWsSession({
+        url: `ws://127.0.0.1:${daemon.port}/ws`,
+        hello: {
+          type: "hello",
+          protocolVersion: DAEMON_PROTOCOL_VERSION,
+          clientId: "cid_narrow_parent",
+          clientType: "browser",
+          capabilities: { [CLIENT_CAPS.ownedSubscriptions]: true },
+        },
+      });
+      await parent.nextEvent((msg) => msg.type === "hosts.route.closed");
+      const routedAfterParentReconnect = await openRoutedChannel(
+        parentReconnect,
+        "ch-after-parent-reconnect",
+        "cid_fresh_child",
+      );
+      expect((await listDir(routedAfterParentReconnect, projectB)).type).toBe(
+        "file_explorer_response",
+      );
+      await expectDenied(routedAfterParentReconnect, outsideDir);
+    } finally {
+      parent.ws.close();
+      parentReconnect?.ws.close();
+      await owner.close();
+    }
+  }, 60_000);
 });

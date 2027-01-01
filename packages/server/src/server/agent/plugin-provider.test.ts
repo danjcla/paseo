@@ -1073,10 +1073,12 @@ test.each(["bare", "lifecycle"] as const)(
   },
 );
 
-test("a rejecting close on a bare connection after native write deadline stays fenced until a later close succeeds", async () => {
+test("a rejecting close on a bare connection after native write deadline stays fenced and retries automatically through hot replacement", async () => {
   const capabilities = [...CAPABILITIES, "session.archive", "session.unarchive"] as const;
   const archiveStarted = Promise.withResolvers<void>();
-  const firstCloseCalled = Promise.withResolvers<void>();
+  const firstCloseRejected = Promise.withResolvers<void>();
+  const secondCloseStarted = Promise.withResolvers<void>();
+  const releaseSecondClose = Promise.withResolvers<void>();
   let closeCalls = 0;
   const closeError = new Error("Transient close failure");
   const older = createProviderHarness({
@@ -1109,9 +1111,11 @@ test("a rejecting close on a bare connection after native write deadline stays f
         async close() {
           closeCalls += 1;
           if (closeCalls === 1) {
-            firstCloseCalled.resolve();
+            firstCloseRejected.resolve();
             throw closeError;
           }
+          secondCloseStarted.resolve();
+          await releaseSecondClose.promise;
           await original.close();
         },
       };
@@ -1119,7 +1123,10 @@ test("a rejecting close on a bare connection after native write deadline stays f
   };
   const logger = createTestLogger();
   const warn = vi.spyOn(logger, "warn");
-  const registry = new PluginAgentClientRegistry(logger, { nativeWriteDeadlineMs: 80 });
+  const registry = new PluginAgentClientRegistry(logger, {
+    nativeWriteDeadlineMs: 80,
+    nativeWriteCloseRetryMs: 40,
+  });
   registry.replace([registration]);
   const definition = registry.definitions()[registration.id]!;
   const first = definition.createClient(logger, {});
@@ -1138,9 +1145,11 @@ test("a rejecting close on a bare connection after native write deadline stays f
     await expect(archive).rejects.toThrow("Caller timed out");
     first.retire!();
 
-    await firstCloseCalled.promise;
+    await firstCloseRejected.promise;
     await expect.poll(() => warn.mock.calls.length).toBeGreaterThan(0);
 
+    // Automatic retry fires without calling first.shutdown(), while the fence holds until quiescence.
+    await secondCloseStarted.promise;
     const fencedAbort = new AbortController();
     const fencedRestore = replacement.unarchiveNativeSession!(handle, {
       signal: fencedAbort.signal,
@@ -1151,12 +1160,13 @@ test("a rejecting close on a bare connection after native write deadline stays f
     await fencedRejected;
     expect(newer.inputs).toEqual([]);
 
-    await first.shutdown!();
+    releaseSecondClose.resolve();
     expect(closeCalls).toBe(2);
     await expect(replacement.unarchiveNativeSession!(handle)).resolves.toBe(true);
     expect(newer.inputs.map((input) => input.type)).toEqual(["session.unarchive"]);
   } finally {
     archiveAbort.abort();
+    releaseSecondClose.resolve();
     await registry.shutdown().catch(() => undefined);
   }
 });

@@ -352,6 +352,7 @@ interface SocketDetachDetails {
 /** How a socket starts out: admitted, or with what it sent to be judged at its hello. */
 interface SocketOpening {
   admission: SessionAdmission | null;
+  viaInheritedScope?: SessionScope;
   passwordOnOpen?: string;
 }
 
@@ -360,6 +361,7 @@ interface PendingConnection {
   helloTimeout: ReturnType<typeof setTimeout> | null;
   identity: WebSocketConnectionIdentity;
   admission: SessionAdmission | null;
+  viaInheritedScope?: SessionScope;
   /** The host password sent as the socket opened, judged with the hello. */
   passwordOnOpen?: string;
   authenticating: boolean;
@@ -2999,18 +3001,10 @@ export class VoiceAssistantWebSocketServer {
     const pluginRegistration = this.pluginSockets.get(ws);
     const isCallerScopedPlugin = pluginRegistration?.kind === "caller";
 
-    const ceilingAdmitted = applySessionPermissionCeiling(
+    const admitted = applySessionPermissionCeiling(
       pending.admission,
       isCallerScopedPlugin ? undefined : message.sessionPermissions,
     );
-    const viaScope = this.liveViaSessionScope(ws);
-    const admitted =
-      viaScope !== undefined
-        ? {
-            ...ceilingAdmitted,
-            scope: intersectSessionScopes(ceilingAdmitted.scope, viaScope),
-          }
-        : ceilingAdmitted;
     pending.admission = admitted;
     pending.identity.clientId = clientId;
     if (message.appVersion) {
@@ -3095,16 +3089,16 @@ export class VoiceAssistantWebSocketServer {
     orderingDevice: ReturnType<typeof orderingDeviceFor>;
     sessionKey: string;
   }): void {
-    const { ws, message, pending, pluginRegistration, isCallerScopedPlugin, clientId, sessionKey } =
-      params;
-    const viaScope = this.liveViaSessionScope(ws);
-    const finalAdmitted =
-      viaScope !== undefined
-        ? {
-            ...params.admitted,
-            scope: intersectSessionScopes(params.admitted.scope, viaScope),
-          }
-        : params.admitted;
+    const {
+      ws,
+      message,
+      pending,
+      admitted: finalAdmitted,
+      pluginRegistration,
+      isCallerScopedPlugin,
+      clientId,
+      sessionKey,
+    } = params;
     pending.admission = finalAdmitted;
     this.clearPendingConnection(ws);
     const existing = this.findReconnectableSession(pluginRegistration, sessionKey);
@@ -3130,7 +3124,14 @@ export class VoiceAssistantWebSocketServer {
       admission: finalAdmitted,
       identity: pending.identity,
     });
-    this.applyInitialSessionPolicy(connection, finalAdmitted, pluginRegistration, message);
+    const inheritedScope = this.effectiveInheritedScope(ws, pending);
+    this.applyInitialSessionPolicy(
+      connection,
+      finalAdmitted,
+      pluginRegistration,
+      message,
+      inheritedScope,
+    );
     connection.session.setRouted(message.routed === true);
     this.assignHostSource(
       connection,
@@ -3171,6 +3172,7 @@ export class VoiceAssistantWebSocketServer {
     admission: SessionAdmission,
     pluginRegistration: PluginSocketRegistration | undefined,
     message: WSHelloMessage,
+    inheritedScope?: SessionScope,
   ): void {
     const isCallerScopedPlugin = pluginRegistration?.kind === "caller";
     connection.pluginPermissionCeiling = isCallerScopedPlugin
@@ -3183,7 +3185,10 @@ export class VoiceAssistantWebSocketServer {
       intersectPermissions(admission.permissions, connection.permissionCeiling),
     );
     connection.pluginSessionScope = isCallerScopedPlugin ? undefined : admission.scope;
-    connection.session.setScope(isCallerScopedPlugin ? pluginRegistration.scope : admission.scope);
+    const effectiveScope = isCallerScopedPlugin
+      ? pluginRegistration.scope
+      : intersectSessionScopes(admission.scope, inheritedScope);
+    connection.session.setScope(effectiveScope);
     this.scheduleSessionExpiry(connection);
   }
 
@@ -3626,13 +3631,20 @@ export class VoiceAssistantWebSocketServer {
     existing.session.setPermissions(
       intersectPermissions(admission.permissions, existing.permissionCeiling),
     );
-    existing.session.setScope(merged.scope);
-    const parentId = existing.session.getSessionId();
-    for (const candidate of this.collectDerivedSessionConnections(parentId)) {
-      if (!isScopedPluginConnection(candidate)) {
-        candidate.pluginSessionScope = merged.scope;
-      }
-      candidate.session.setScope(merged.scope);
+    existing.viaSessionId = this.socketViaSessionIds.get(ws) ?? null;
+    const inheritedScope = this.effectiveInheritedScope(ws, pending);
+    const existingEffectiveScope = intersectSessionScopes(
+      existing.pluginSessionScope,
+      inheritedScope,
+    );
+    existing.session.setScope(existingEffectiveScope);
+    const existingId = existing.session.getSessionId();
+    for (const { connection, scope } of this.computeDerivedEffectiveScopes(
+      existingId,
+      existingEffectiveScope,
+      this.collectDerivedSessionConnections(existingId),
+    )) {
+      connection.session.setScope(scope);
     }
     this.scheduleSessionExpiry(existing);
     existing.authMethod = admission.authMethod ?? existing.authMethod;
@@ -3646,7 +3658,6 @@ export class VoiceAssistantWebSocketServer {
     existing.clientType = message.clientType;
     if (message.clientInfo) existing.clientInfo = message.clientInfo;
     if (message.hostLink) existing.servesHostLink = true;
-    existing.viaSessionId = this.socketViaSessionIds.get(ws) ?? null;
     existing.lastIdentity = this.toConnectedClientIdentity(ws, pending.identity);
     existing.session.setRouted(message.routed === true);
     this.assignHostSource(existing, message, admission.principalId);
@@ -4795,44 +4806,48 @@ export class VoiceAssistantWebSocketServer {
       this.accountsBehindSession(sessionId, matched),
     );
     const normalized = toWireSessionScope(scope ?? undefined);
-    let effectiveScope = normalized;
+    let rootEffective = normalized;
     for (const root of rootMatches) {
       if (root.viaSessionId === null) continue;
       const parentScope = all
         .find((candidate) => candidate.session.getSessionId() === root.viaSessionId)
         ?.session.getScope();
       if (parentScope !== undefined) {
-        effectiveScope = toWireSessionScope(
-          intersectSessionScopes(effectiveScope ?? undefined, parentScope),
+        rootEffective = toWireSessionScope(
+          intersectSessionScopes(rootEffective ?? undefined, parentScope),
         );
       }
     }
     const hasPhones = this.notifications.accountsOfSession(sessionId).length > 0;
-    for (const connection of matched) {
+    for (const connection of rootMatches) {
       if (!isScopedPluginConnection(connection)) {
-        connection.pluginSessionScope = effectiveScope ?? undefined;
+        connection.pluginSessionScope = normalized ?? undefined;
       }
     }
-    const affectedIds = new Set([
-      sessionId,
-      ...derived.map((connection) => connection.session.getSessionId()),
-    ]);
+    const derivedUpdates = this.computeDerivedEffectiveScopes(sessionId, rootEffective, derived);
+    const effectiveById = new Map<string, WireSessionScope | null>([[sessionId, rootEffective]]);
+    const applyPairs: Array<{ connection: SessionConnection; scope: WireSessionScope | null }> =
+      rootMatches.map((connection) => ({ connection, scope: rootEffective }));
+    for (const { connection, scope: candidateScope } of derivedUpdates) {
+      const normalizedChild = toWireSessionScope(candidateScope);
+      effectiveById.set(connection.session.getSessionId(), normalizedChild);
+      applyPairs.push({ connection, scope: normalizedChild });
+    }
     for (const [pendingWs, pending] of this.pendingConnections) {
       const viaSessionId = this.socketViaSessionIds.get(pendingWs);
-      if (viaSessionId && affectedIds.has(viaSessionId) && pending.admission) {
-        pending.admission = {
-          ...pending.admission,
-          scope: effectiveScope ?? undefined,
-        };
+      if (viaSessionId && effectiveById.has(viaSessionId)) {
+        pending.viaInheritedScope = effectiveById.get(viaSessionId) ?? undefined;
       }
     }
     const applied = Promise.all(
-      matched.map((connection) => connection.session.applyScope(effectiveScope)),
+      applyPairs.map(({ connection, scope: targetScope }) =>
+        connection.session.applyScope(targetScope),
+      ),
     );
     await this.alongWithPhones(applied, () =>
-      this.notifications.setSessionScope(sessionId, effectiveScope),
+      this.notifications.setSessionScope(sessionId, rootEffective),
     );
-    return { sessionId, updated: matched.length > 0 || hasPhones, scope: effectiveScope };
+    return { sessionId, updated: matched.length > 0 || hasPhones, scope: rootEffective };
   }
 
   /** Whose logins changing a session affects. Its phones are still notified after it ends. */
@@ -5597,32 +5612,59 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  private liveViaSessionScope(ws: WebSocketLike): SessionScope | undefined {
+  private effectiveInheritedScope(
+    ws: WebSocketLike,
+    pending: Pick<PendingConnection, "viaInheritedScope">,
+  ): SessionScope | undefined {
     const viaSessionId = this.socketViaSessionIds.get(ws);
     if (!viaSessionId) return undefined;
     const parent = this.snapshotSessionConnections().find(
       (candidate) => candidate.session.getSessionId() === viaSessionId,
     );
-    return parent?.session.getScope();
+    return parent ? parent.session.getScope() : pending.viaInheritedScope;
+  }
+
+  private computeDerivedEffectiveScopes(
+    rootSessionId: string,
+    rootEffective: SessionScope | null | undefined,
+    derived: readonly SessionConnection[],
+  ): Array<{ connection: SessionConnection; scope: SessionScope | undefined }> {
+    const effectiveById = new Map<string, SessionScope | undefined>([
+      [rootSessionId, rootEffective ?? undefined],
+    ]);
+    const updates: Array<{ connection: SessionConnection; scope: SessionScope | undefined }> = [];
+    for (const candidate of derived) {
+      const parentId = isScopedPluginConnection(candidate)
+        ? candidate.parentSessionId
+        : candidate.viaSessionId;
+      const parentEffective = parentId != null ? effectiveById.get(parentId) : undefined;
+      const ownScope = isScopedPluginConnection(candidate)
+        ? undefined
+        : candidate.pluginSessionScope;
+      const candidateEffective = intersectSessionScopes(ownScope, parentEffective);
+      effectiveById.set(candidate.session.getSessionId(), candidateEffective);
+      updates.push({ connection: candidate, scope: candidateEffective });
+    }
+    return updates;
   }
 
   private collectDerivedSessionConnections(rootSessionId: string): SessionConnection[] {
     const all = this.snapshotSessionConnections();
     const seenIds = new Set<string>([rootSessionId]);
+    const queue: string[] = [rootSessionId];
     const derived: SessionConnection[] = [];
-    let grew = true;
-    while (grew) {
-      grew = false;
+    while (queue.length > 0) {
+      const currentParentId = queue.shift()!;
       for (const candidate of all) {
         const candidateId = candidate.session.getSessionId();
         if (seenIds.has(candidateId)) continue;
         const parentId = isScopedPluginConnection(candidate)
           ? candidate.parentSessionId
           : candidate.viaSessionId;
-        if (parentId != null && seenIds.has(parentId)) {
+        if (parentId === currentParentId) {
           seenIds.add(candidateId);
           derived.push(candidate);
-          grew = true;
+          queue.push(candidateId);
         }
       }
     }
@@ -5645,8 +5687,8 @@ export class VoiceAssistantWebSocketServer {
               principalId: connection.principalId,
               permissions,
               authMethod: connection.authMethod,
-              scope: connection.session.getScope(),
             },
+            viaInheritedScope: connection.session.getScope(),
           });
         },
         onChannelsChanged: () => this.connectedClientsNotifier.notify(),
