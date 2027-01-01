@@ -489,7 +489,11 @@ export interface AgentMessageDelivery {
   clearRecipient(
     recipientId: string,
     reason: RecipientClosureReason,
-    options?: { actorAgentId?: string; recipientTitle?: string | null },
+    options?: {
+      actorAgentId?: string;
+      recipientTitle?: string | null;
+      onDurableCleared?: () => void;
+    },
   ): Promise<void>;
   /** Message IDs currently queued in memory or awaiting startup purge after a failed clear. */
   pendingMessageIds(recipientId: string): string[];
@@ -514,7 +518,11 @@ export interface AgentMessageDelivery {
   /** Migrate any remaining `queued` rows on a bound predecessor into its resolved successor. */
   migrateQueuedForBoundPredecessor(
     predecessorAgentId: string,
-    options?: { skipConflicts?: boolean },
+    options?: {
+      skipConflicts?: boolean;
+      expectedTargetAgentId?: string;
+      skipIds?: readonly string[];
+    },
   ): Promise<{
     targetAgentId: string;
     migratedRecords: PersistedQueuedMessage[];
@@ -1403,8 +1411,9 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     fromRecipientId: string,
     toRecipientId: string,
     hopDelta: number,
-  ): void {
-    if (fromRecipientId === toRecipientId) return;
+    options?: { skipAttempt?: boolean },
+  ): "attached_existing" | "relocated" {
+    if (fromRecipientId === toRecipientId) return "relocated";
     const fromInbox = inboxes.get(fromRecipientId);
     const idx = fromInbox?.messages.indexOf(item) ?? -1;
     if (fromInbox && idx >= 0) {
@@ -1444,7 +1453,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       );
       notifyIfFollowUpCleared(fromRecipientId);
       changed(fromRecipientId);
-      return;
+      return "attached_existing";
     }
     targetInbox.messages.push(item);
     inboxes.set(toRecipientId, targetInbox);
@@ -1453,9 +1462,10 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     changed(fromRecipientId);
     changed(toRecipientId);
     if (!closed && !targetInbox.restoring) {
-      attempt(toRecipientId);
+      if (!options?.skipAttempt) attempt(toRecipientId);
       scheduleSoftSteer(toRecipientId, targetInbox);
     }
+    return "relocated";
   }
 
   function resolveHandoffTargetSync(startAgentId: string): {
@@ -1475,6 +1485,66 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return { resolvedAgentId: current, hopCount };
   }
 
+  async function countUndelivered(agentId: string): Promise<number> {
+    const ids = new Set<string>();
+    for (const record of await store.listByRecipient(agentId)) ids.add(record.id);
+    for (const message of inboxes.get(agentId)?.messages ?? []) ids.add(message.id);
+    return ids.size;
+  }
+
+  async function isRecipientActiveAndUnfenced(agentId: string): Promise<boolean> {
+    const status = (await dependencies.recipientStatus?.(agentId)) ?? {
+      status: "active" as const,
+    };
+    return status.status === "active" && (archivingFence.get(agentId) ?? 0) === 0;
+  }
+
+  function runTrackedStoreMigration(
+    predecessorAgentId: string,
+    expectedTargetAgentId: string,
+    options?: { skipConflicts?: boolean; skipIds?: readonly string[] },
+  ): Promise<{
+    targetAgentId: string;
+    migratedRecords: PersistedQueuedMessage[];
+    deduplicatedIds: string[];
+    conflictedIds: string[];
+  } | null> {
+    const promise = store
+      .migrateQueuedForBoundPredecessor(predecessorAgentId, {
+        ...options,
+        expectedTargetAgentId,
+      })
+      .then((migrated) => {
+        if (migrated?.conflictedIds.length) {
+          report(
+            new Error("handoff_migration_fingerprint_conflict"),
+            predecessorAgentId,
+            migrated.conflictedIds,
+          );
+        }
+        if (
+          migrated &&
+          (migrated.migratedRecords.length > 0 || migrated.deduplicatedIds.length > 0)
+        ) {
+          moveMigratedRecordsToInbox(
+            predecessorAgentId,
+            migrated.targetAgentId,
+            migrated.migratedRecords,
+            migrated.deduplicatedIds,
+          );
+        }
+        return migrated;
+      });
+    trackPendingSave(
+      expectedTargetAgentId,
+      promise.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return promise;
+  }
+
   /** A dispatch that did not happen leaves its messages queued, each still in its place. */
   async function handBack(recipientId: string, messages: Admitted[]): Promise<void> {
     if (!messages.length) return;
@@ -1482,29 +1552,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     const reverted = write(store.revertDispatching(recipientId, ids), recipientId, ids);
     for (const message of messages) if (message.state === "claimed") message.state = "queued";
     await reverted;
-    if (!handoffLinks.has(recipientId)) return;
+    const terminalId = resolveHandoffTargetSync(recipientId).resolvedAgentId;
+    if (terminalId === recipientId) return;
     try {
-      const migrated = await store.migrateQueuedForBoundPredecessor(recipientId, {
-        skipConflicts: true,
-      });
-      if (migrated?.conflictedIds.length) {
-        report(
-          new Error("handoff_migration_fingerprint_conflict"),
-          recipientId,
-          migrated.conflictedIds,
-        );
-      }
-      if (
-        migrated &&
-        (migrated.migratedRecords.length > 0 || migrated.deduplicatedIds.length > 0)
-      ) {
-        moveMigratedRecordsToInbox(
-          recipientId,
-          migrated.targetAgentId,
-          migrated.migratedRecords,
-          migrated.deduplicatedIds,
-        );
-      }
+      if (!(await isRecipientActiveAndUnfenced(terminalId))) return;
+      if (resolveHandoffTargetSync(recipientId).resolvedAgentId !== terminalId) return;
+      if ((archivingFence.get(terminalId) ?? 0) > 0) return;
+      await runTrackedStoreMigration(recipientId, terminalId, { skipConflicts: true });
     } catch (error) {
       report(error, recipientId, ids);
     }
@@ -2394,11 +2448,20 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       }
       return;
     }
+    let relocation: "attached_existing" | "relocated" | null = null;
+    const isDuplicateDispatching =
+      result.status === "duplicate" && result.record.state === "dispatching";
     if (actualRecipientId !== recipientId) {
-      relocateRedirectedItem(item, recipientId, actualRecipientId, result.hopCount ?? 1);
+      relocation = relocateRedirectedItem(
+        item,
+        recipientId,
+        actualRecipientId,
+        result.hopCount ?? 1,
+        { skipAttempt: isDuplicateDispatching },
+      );
     }
-    // A dispatch the store never saw removed already reached the recipient.
-    if (result.status === "duplicate" && result.record.state === "dispatching") {
+    // A dispatch the store never saw removed already reached the recipient unless attached to a live owner.
+    if (isDuplicateDispatching && relocation !== "attached_existing") {
       claim(item, "turn_started", { interruptedRunningTurn: false });
     }
     changed(actualRecipientId);
@@ -2541,8 +2604,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     recipientId: string,
     interrupted: PersistedQueuedMessage[],
     clearedIds: ReadonlySet<string> | null,
-  ): Promise<void> {
-    if (!interrupted.length) return;
+  ): Promise<string[]> {
+    if (!interrupted.length) return [];
     let evidence: DeliveryEvidence = { matches: [], lastPrompt: null };
     if (dependencies.readDeliveryEvidence) {
       try {
@@ -2555,18 +2618,22 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           recipientId,
           interrupted.map((record) => record.id),
         );
-        return;
+        return clearedIds === null
+          ? []
+          : interrupted.filter((record) => clearedIds.has(record.id)).map((record) => record.id);
       }
     }
     const submitted = findSubmitted(evidence, interrupted);
     const delivered = interrupted.filter(({ id }) => submitted.has(id));
     const recordedIds: string[] = [];
+    const unresolvedClearedIds: string[] = [];
     // A receipt write can fail independently of SQLite. Leave that row for the next startup.
     for (const record of delivered) {
       try {
         await dependencies.onDelivered?.(record);
         recordedIds.push(record.id);
       } catch (error) {
+        if (clearedIds?.has(record.id)) unresolvedClearedIds.push(record.id);
         report(error, recipientId, [record.id]);
       }
     }
@@ -2595,6 +2662,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         });
       }
     }
+    return unresolvedClearedIds;
   }
 
   /** Settle the dispatches a crash or shutdown interrupted, from what the history shows. */
@@ -2982,18 +3050,32 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     initial: { resolvedAgentId: string; hopCount: number },
   ): Promise<{ resolvedAgentId: string; hopCount: number }> {
     let preResolved = initial;
-    while ((archivingFence.get(preResolved.resolvedAgentId) ?? 0) > 0) {
-      await waitForArchiveFence(preResolved.resolvedAgentId);
-      preResolved = resolveHandoffTargetSync(message.recipientId);
-      assertRecipientPin(message, preResolved);
-    }
-    if (message.unarchive === false) {
-      const status = await dependencies.recipientStatus?.(preResolved.resolvedAgentId);
-      if (status?.status === "archived") {
-        throw new ArchivedAgentMessageError(preResolved.resolvedAgentId);
+    let waitedOnFence = false;
+    while (true) {
+      if ((archivingFence.get(preResolved.resolvedAgentId) ?? 0) > 0) {
+        waitedOnFence = true;
+        await waitForArchiveFence(preResolved.resolvedAgentId);
+        preResolved = resolveHandoffTargetSync(message.recipientId);
+        assertRecipientPin(message, preResolved);
+        continue;
       }
+      if (message.unarchive === false && (waitedOnFence || preResolved.hopCount > 0)) {
+        const status = await dependencies.recipientStatus?.(preResolved.resolvedAgentId);
+        if (status?.status === "archived" || status?.status === "deleted") {
+          throw new ArchivedAgentMessageError(preResolved.resolvedAgentId);
+        }
+        const next = resolveHandoffTargetSync(message.recipientId);
+        assertRecipientPin(message, next);
+        if (
+          next.resolvedAgentId !== preResolved.resolvedAgentId ||
+          (archivingFence.get(next.resolvedAgentId) ?? 0) > 0
+        ) {
+          preResolved = next;
+          continue;
+        }
+      }
+      return preResolved;
     }
-    return preResolved;
   }
 
   async function enqueueMessage(
@@ -3013,8 +3095,11 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     }
     let preResolved = resolveHandoffTargetSync(message.recipientId);
     assertRecipientPin(message, preResolved);
-    // Keep the unfenced path synchronous before admit() so back-to-back calls preserve FIFO order.
-    if ((archivingFence.get(preResolved.resolvedAgentId) ?? 0) > 0) {
+    // Keep the unfenced, unredirected path synchronous before admit() so back-to-back calls preserve FIFO order.
+    if (
+      (archivingFence.get(preResolved.resolvedAgentId) ?? 0) > 0 ||
+      (message.unarchive === false && preResolved.hopCount > 0)
+    ) {
       preResolved = await waitOutArchiveFence(message, preResolved);
     }
     const effectiveRecipientId = preResolved.resolvedAgentId;
@@ -3087,13 +3172,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     recipientId: string,
     records: PersistedQueuedMessage[],
     recipient: RecipientStartupStatus,
-  ): Promise<PersistedQueuedMessage[]> {
+  ): Promise<{ remaining: PersistedQueuedMessage[]; unresolvedTombstoneIds: string[] }> {
     if (recipient.status === "deleted" || !recipient.clearedMessageIds?.length) {
-      return records;
+      return { remaining: records, unresolvedTombstoneIds: [] };
     }
     const clearedIds = new Set(recipient.clearedMessageIds);
     const cleared = records.filter((record) => clearedIds.has(record.id));
-    if (cleared.length === 0) return records;
+    if (cleared.length === 0) return { remaining: records, unresolvedTombstoneIds: [] };
     const dispatchingCleared = cleared.filter((record) => record.state === "dispatching");
     const queuedCleared = cleared.filter((record) => record.state !== "dispatching");
     if (queuedCleared.length > 0) {
@@ -3106,14 +3191,56 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         });
       }
     }
-    await reconcileArchived(recipientId, dispatchingCleared, clearedIds);
-    return records.filter((record) => !clearedIds.has(record.id));
+    const unresolvedTombstoneIds = await reconcileArchived(
+      recipientId,
+      dispatchingCleared,
+      clearedIds,
+    );
+    return {
+      remaining: records.filter((record) => !clearedIds.has(record.id)),
+      unresolvedTombstoneIds,
+    };
+  }
+
+  async function migrateBoundRecipientAtStartup(
+    recipientId: string,
+    targetAgentId: string,
+    records: PersistedQueuedMessage[],
+    restoreQueues: Map<string, PersistedQueuedMessage[]>,
+    unresolvedTombstonesByRecipient: ReadonlyMap<string, ReadonlySet<string>>,
+  ): Promise<void> {
+    try {
+      const skipIds = unresolvedTombstonesByRecipient.get(targetAgentId);
+      const migrated = await store.migrateQueuedForBoundPredecessor(recipientId, {
+        skipConflicts: true,
+        ...(skipIds?.size ? { skipIds: Array.from(skipIds) } : {}),
+      });
+      if (migrated?.conflictedIds.length) {
+        report(
+          new Error("handoff_migration_fingerprint_conflict"),
+          recipientId,
+          migrated.conflictedIds,
+        );
+      }
+      if (migrated && migrated.migratedRecords.length > 0) {
+        const targetRecords = restoreQueues.get(migrated.targetAgentId) ?? [];
+        targetRecords.push(...migrated.migratedRecords);
+        restoreQueues.set(migrated.targetAgentId, targetRecords);
+      }
+    } catch (error) {
+      report(
+        error,
+        recipientId,
+        records.map((record) => record.id),
+      );
+    }
   }
 
   async function recoverBoundRecipient(
     recipientId: string,
     records: PersistedQueuedMessage[],
     restoreQueues: Map<string, PersistedQueuedMessage[]>,
+    unresolvedTombstonesByRecipient: ReadonlyMap<string, ReadonlySet<string>>,
   ): Promise<boolean> {
     const resolved = await store.resolveHandoffTarget(recipientId);
     if (resolved.hopCount === 0) return false;
@@ -3159,29 +3286,13 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         await store.revertDispatching(recipientId, unsubmittedIds);
       }
     }
-    try {
-      const migrated = await store.migrateQueuedForBoundPredecessor(recipientId, {
-        skipConflicts: true,
-      });
-      if (migrated?.conflictedIds.length) {
-        report(
-          new Error("handoff_migration_fingerprint_conflict"),
-          recipientId,
-          migrated.conflictedIds,
-        );
-      }
-      if (migrated && migrated.migratedRecords.length > 0) {
-        const targetRecords = restoreQueues.get(migrated.targetAgentId) ?? [];
-        targetRecords.push(...migrated.migratedRecords);
-        restoreQueues.set(migrated.targetAgentId, targetRecords);
-      }
-    } catch (error) {
-      report(
-        error,
-        recipientId,
-        records.map((record) => record.id),
-      );
-    }
+    await migrateBoundRecipientAtStartup(
+      recipientId,
+      resolved.resolvedAgentId,
+      records,
+      restoreQueues,
+      unresolvedTombstonesByRecipient,
+    );
     return true;
   }
 
@@ -3276,6 +3387,33 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     );
   }
 
+  async function awaitDirectLaneReady(
+    recipientId: string,
+    pinRecipient: boolean,
+    totalHops: number,
+  ): Promise<{ redirectTo: string; nextHops: number } | null> {
+    while (true) {
+      const latest = resolveHandoffTargetSync(recipientId);
+      if (latest.resolvedAgentId !== recipientId) {
+        if (pinRecipient) {
+          throw new AgentHandoffScopeError(latest.resolvedAgentId);
+        }
+        if (totalHops + latest.hopCount <= MAX_HANDOFF_HOPS) {
+          return {
+            redirectTo: latest.resolvedAgentId,
+            nextHops: totalHops + latest.hopCount,
+          };
+        }
+      }
+      if ((archivingFence.get(recipientId) ?? 0) > 0) {
+        // Stay inside this lane reservation so later direct sends cannot overtake us.
+        await waitForArchiveFence(recipientId);
+        continue;
+      }
+      return null;
+    }
+  }
+
   async function sendDirectHop<Result extends PromptDispatchResult>(
     direct: DirectPrompt,
     send: (joined: JoinedPrompt) => Promise<Result>,
@@ -3334,24 +3472,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         let result: Result;
         let joined: JoinedPrompt;
         try {
-          const latest = resolveHandoffTargetSync(recipientId);
-          if (latest.resolvedAgentId !== recipientId) {
-            if (resolvedDirect.pinRecipient === true) {
-              throw new AgentHandoffScopeError(latest.resolvedAgentId);
-            }
-            if (totalHops + latest.hopCount <= MAX_HANDOFF_HOPS) {
-              void sendDirectHop(
-                { ...resolvedDirect, recipientId: latest.resolvedAgentId },
-                send,
-                originId,
-                totalHops + latest.hopCount,
-              ).then(resolve, reject);
-              return;
-            }
-          }
-          if ((archivingFence.get(recipientId) ?? 0) > 0) {
-            await waitForArchiveFence(recipientId);
-            void sendDirectHop(resolvedDirect, send, originId, totalHops).then(resolve, reject);
+          const redirect = await awaitDirectLaneReady(
+            recipientId,
+            resolvedDirect.pinRecipient === true,
+            totalHops,
+          );
+          if (redirect) {
+            void sendDirectHop(
+              { ...resolvedDirect, recipientId: redirect.redirectTo },
+              send,
+              originId,
+              redirect.nextHops,
+            ).then(resolve, reject);
             return;
           }
           const deferredBoundary = queuedBehindCurrentProvider(resolvedDirect);
@@ -3426,13 +3558,21 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       // Pass 1: purge tombstoned rows across ALL recipients before any migration runs.
       const statuses = new Map<string, RecipientStartupStatus>();
       const survivingQueues = new Map<string, PersistedQueuedMessage[]>();
+      const unresolvedTombstonesByRecipient = new Map<string, Set<string>>();
       for (const recipientId of Array.from(queues.keys())) {
         const records = queues.get(recipientId)!;
         const recipient = (await dependencies.recipientStatus?.(recipientId)) ?? {
           status: "active" as const,
         };
         statuses.set(recipientId, recipient);
-        const remaining = await purgeClearedMessageIds(recipientId, records, recipient);
+        const { remaining, unresolvedTombstoneIds } = await purgeClearedMessageIds(
+          recipientId,
+          records,
+          recipient,
+        );
+        if (unresolvedTombstoneIds.length > 0) {
+          unresolvedTombstonesByRecipient.set(recipientId, new Set(unresolvedTombstoneIds));
+        }
         if (remaining.length > 0) {
           survivingQueues.set(recipientId, remaining);
         }
@@ -3443,7 +3583,14 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         const recipient = statuses.get(recipientId)!;
         if (recipient.status !== "deleted") {
           try {
-            if (await recoverBoundRecipient(recipientId, remaining, restoreQueues)) {
+            if (
+              await recoverBoundRecipient(
+                recipientId,
+                remaining,
+                restoreQueues,
+                unresolvedTombstonesByRecipient,
+              )
+            ) {
               continue;
             }
           } catch (error) {
@@ -3634,6 +3781,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         } else {
           unclearedIds.delete(recipientId);
         }
+        // Release the archive fence before notifying withdrawn listeners so bound senders never deadlock.
+        options?.onDurableCleared?.();
         if (sourcesById.size) {
           changed(recipientId);
           for (const [id, source] of sourcesById) {
@@ -3656,28 +3805,46 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     unclearedMessageIds(recipientId) {
       return Array.from(unclearedIds.get(recipientId) ?? []);
     },
-    async bindHandoff(input) {
-      if ((archivingFence.get(input.successorAgentId) ?? 0) > 0) {
-        return {
+    bindHandoff(input) {
+      const terminalId = resolveHandoffTargetSync(input.successorAgentId).resolvedAgentId;
+      const effectiveExpectedTarget = input.expectedTargetAgentId ?? terminalId;
+      if (
+        (archivingFence.get(input.successorAgentId) ?? 0) > 0 ||
+        (archivingFence.get(terminalId) ?? 0) > 0 ||
+        (archivingFence.get(effectiveExpectedTarget) ?? 0) > 0
+      ) {
+        return Promise.resolve({
           ok: false,
           errorCode: "INVALID_HANDOFF",
           error: "Successor agent is currently being archived",
-        };
+        });
       }
-      const result = await store.bindHandoff({
-        ...input,
-        boundAt: input.boundAt ?? new Date().toISOString(),
-      });
-      if (result.ok) {
-        handoffLinks.set(result.predecessorAgentId, result.successorAgentId);
-        moveMigratedRecordsToInbox(
-          result.predecessorAgentId,
-          result.targetAgentId,
-          result.migratedRecords,
-          result.deduplicatedIds,
-        );
-      }
-      return result;
+      const promise = store
+        .bindHandoff({
+          ...input,
+          expectedTargetAgentId: effectiveExpectedTarget,
+          boundAt: input.boundAt ?? new Date().toISOString(),
+        })
+        .then((result) => {
+          if (result.ok) {
+            handoffLinks.set(result.predecessorAgentId, result.successorAgentId);
+            moveMigratedRecordsToInbox(
+              result.predecessorAgentId,
+              result.targetAgentId,
+              result.migratedRecords,
+              result.deduplicatedIds,
+            );
+          }
+          return result;
+        });
+      trackPendingSave(
+        effectiveExpectedTarget,
+        promise.then(
+          () => undefined,
+          () => undefined,
+        ),
+      );
+      return promise;
     },
     getHandoffLink(predecessorAgentId) {
       return store.getHandoffLink(predecessorAgentId);
@@ -3698,42 +3865,34 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
       await drainPendingSaves(predecessorAgentId);
       const resolved = await store.resolveHandoffTarget(predecessorAgentId);
       if (resolved.hopCount === 0) return null;
-      if (!options?.skipConflicts) {
-        const targetStatus = (await dependencies.recipientStatus?.(resolved.resolvedAgentId)) ?? {
-          status: "active" as const,
-        };
-        const targetActive =
-          targetStatus.status === "active" &&
-          (archivingFence.get(resolved.resolvedAgentId) ?? 0) === 0;
-        if (!targetActive) {
-          const ids = new Set<string>();
-          for (const record of await store.listByRecipient(predecessorAgentId)) ids.add(record.id);
-          for (const message of inboxes.get(predecessorAgentId)?.messages ?? [])
-            ids.add(message.id);
-          if (ids.size > 0) {
-            throw new AgentQueueNonEmptyError(predecessorAgentId, ids.size);
+      const terminalId = resolved.resolvedAgentId;
+      const refuseOrEmpty = async () => {
+        if (!options?.skipConflicts) {
+          const undelivered = await countUndelivered(predecessorAgentId);
+          if (undelivered > 0) {
+            throw new AgentQueueNonEmptyError(predecessorAgentId, undelivered);
           }
-          return {
-            targetAgentId: resolved.resolvedAgentId,
-            migratedRecords: [],
-            deduplicatedIds: [],
-            conflictedIds: [],
-          };
         }
+        return {
+          targetAgentId: terminalId,
+          migratedRecords: [],
+          deduplicatedIds: [],
+          conflictedIds: [],
+        };
+      };
+      if (!(await isRecipientActiveAndUnfenced(terminalId))) return refuseOrEmpty();
+      const latestTerminalId = resolveHandoffTargetSync(predecessorAgentId).resolvedAgentId;
+      if (latestTerminalId !== terminalId || (archivingFence.get(terminalId) ?? 0) > 0) {
+        return refuseOrEmpty();
       }
-      const migrated = await store.migrateQueuedForBoundPredecessor(predecessorAgentId, options);
-      if (
-        migrated &&
-        (migrated.migratedRecords.length > 0 || migrated.deduplicatedIds.length > 0)
-      ) {
-        moveMigratedRecordsToInbox(
-          predecessorAgentId,
-          migrated.targetAgentId,
-          migrated.migratedRecords,
-          migrated.deduplicatedIds,
-        );
+      try {
+        return await runTrackedStoreMigration(predecessorAgentId, terminalId, options);
+      } catch (error) {
+        if (error instanceof Error && error.message === "handoff_migration_target_changed") {
+          return refuseOrEmpty();
+        }
+        throw error;
       }
-      return migrated;
     },
     async getArchiveQueueGuard(agentId) {
       await drainPendingSaves(agentId);

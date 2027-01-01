@@ -1038,6 +1038,46 @@ describe.each(adapters)("AgentMessageQueueStore contract ($name)", (adapter) => 
     expect((await store.listByRecipient("succ")).map((r) => r.id)).toEqual(["c-disp", "ok-move"]);
     expect((await store.listByRecipient("succ"))[0]?.fingerprint).toBe("fp-b");
   });
+
+  test("migrateQueuedForBoundPredecessor enforces expectedTargetAgentId and honors skipIds", async () => {
+    const { store } = await adapter.create();
+    // Leave both rows dispatching at bind time so both stay on pred2 when reverted.
+    await store.enqueue(makeInput({ recipientId: "pred2", id: "skip-tomb", fingerprint: "fp-1" }));
+    await store.enqueue(makeInput({ recipientId: "pred2", id: "move-ok", fingerprint: "fp-2" }));
+    await store.markDispatching("pred2", ["skip-tomb", "move-ok"], "2027-01-01T00:00:01.000Z");
+    await store.enqueue(makeInput({ recipientId: "succ2", id: "skip-tomb", fingerprint: "fp-1" }));
+    await store.bindHandoff({
+      predecessorAgentId: "pred2",
+      successorAgentId: "succ2",
+      handoffId: "h-cas-skip-2",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:02.000Z",
+    });
+    await store.revertDispatching("pred2", ["skip-tomb", "move-ok"]);
+
+    await expect(
+      store.migrateQueuedForBoundPredecessor("pred2", { expectedTargetAgentId: "other-target" }),
+    ).rejects.toThrow("handoff_migration_target_changed");
+    expect((await store.listByRecipient("pred2")).map((r) => r.id).sort()).toEqual([
+      "move-ok",
+      "skip-tomb",
+    ]);
+
+    const migrated = await store.migrateQueuedForBoundPredecessor("pred2", {
+      skipIds: ["skip-tomb"],
+    });
+    expect(migrated).toMatchObject({
+      targetAgentId: "succ2",
+      deduplicatedIds: [],
+      conflictedIds: [],
+    });
+    expect(migrated?.migratedRecords.map((r) => r.id)).toEqual(["move-ok"]);
+    expect((await store.listByRecipient("pred2")).map((r) => r.id)).toEqual(["skip-tomb"]);
+    expect((await store.listByRecipient("succ2")).map((r) => r.id).sort()).toEqual([
+      "move-ok",
+      "skip-tomb",
+    ]);
+  });
 });
 
 describe("createSqliteAgentMessageQueueStore persistence & schema", () => {

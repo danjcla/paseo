@@ -4317,6 +4317,7 @@ describe("ScheduleService", () => {
       expect(afterMidDrift.runs).toHaveLength(1);
       expect(afterMidDrift.runs[0]).toMatchObject({
         status: "failed",
+        agentId: succId,
         error: "Schedule target changed outside caller scope",
       });
       expect(afterMidDrift.runs[0]?.error).not.toContain(succId);
@@ -4329,6 +4330,69 @@ describe("ScheduleService", () => {
       expect(steerSpy.mock.calls.map((call) => call[0])).toEqual([succId]);
       const afterTick = await service.inspect(created.id);
       expect(afterTick.runs.at(-1)).toMatchObject({ status: "succeeded", agentId: succId });
+    } finally {
+      await service.stop();
+    }
+  });
+
+  test("pinned runOnce holds single-run reservation synchronously across async target resolution", async () => {
+    const predId = "88888888-8888-4888-8888-888888888888";
+    const manager = new AgentManager({
+      logger: createTestLogger(),
+      clients: createTestAgentClients(),
+      registry: agentStorage,
+    });
+    await manager.createAgent({ provider: "codex", cwd: tempDir }, predId, {
+      workspaceId: "wks_sched_reserve",
+    });
+    const steerSpy = vi.spyOn(manager, "steerOrReplaceActiveTurn");
+
+    let enteredResolve!: () => void;
+    const resolveEntered = new Promise<void>((r) => {
+      enteredResolve = r;
+    });
+    let releaseResolve!: () => void;
+    const resolveGate = new Promise<void>((r) => {
+      releaseResolve = r;
+    });
+    let holdOnce = true;
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: manager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      resolveHandoffTarget: async (id) => {
+        if (holdOnce) {
+          holdOnce = false;
+          enteredResolve();
+          await resolveGate;
+        }
+        return { requestedAgentId: id, resolvedAgentId: id, hopCount: 0, chain: [id] };
+      },
+    });
+    await service.recover();
+    await service.start();
+    try {
+      const created = await service.create({
+        prompt: "single run reserve",
+        cadence: { type: "every", everyMs: 60_000 },
+        target: { type: "agent", agentId: predId },
+        runOnCreate: false,
+      });
+
+      const firstRun = service.runOnce(created.id, { pinnedAgentId: predId });
+      await resolveEntered;
+      await expect(service.runOnce(created.id, { pinnedAgentId: predId })).rejects.toThrow(
+        "is already running",
+      );
+      now = new Date(now.getTime() + 60_000);
+      await service.tick();
+      releaseResolve();
+      await firstRun;
+      expect(steerSpy).toHaveBeenCalledTimes(1);
+      expect((await service.inspect(created.id)).runs).toHaveLength(1);
     } finally {
       await service.stop();
     }

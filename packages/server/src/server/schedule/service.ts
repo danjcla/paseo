@@ -353,6 +353,7 @@ export class ScheduleService {
     pinnedAgentId?: string,
   ) => Promise<ScheduleExecutionResult>;
   private readonly runningScheduleIds = new Set<string>();
+  private readonly runExecutionAgentIds = new Map<string, string>();
   private readonly heartbeatStops = new Map<string, () => Promise<void>>();
   private readonly heartbeatOwners = new Map<string, string>();
   private readonly liveHeartbeatListeners = new Set<() => void>();
@@ -990,16 +991,16 @@ export class ScheduleService {
   ): Promise<void> {
     const manual = options?.manual === true;
     const pinnedAgentId = options?.pinnedAgentId;
-    if (manual && pinnedAgentId !== undefined && schedule.target.type === "agent") {
-      const currentTarget = await this.resolveAgentTarget(schedule.target.agentId);
-      if (currentTarget !== pinnedAgentId) {
-        throw new AgentHandoffScopeError(currentTarget);
-      }
-    }
-    // Reserve before store I/O; persisted history cannot prove a run is still alive.
+    // Reserve before any await; persisted history cannot prove a run is still alive.
     this.runningScheduleIds.add(schedule.id);
+    let runId: string | undefined;
     try {
-      let runId: string;
+      if (manual && pinnedAgentId !== undefined && schedule.target.type === "agent") {
+        const currentTarget = await this.resolveAgentTarget(schedule.target.agentId);
+        if (currentTarget !== pinnedAgentId) {
+          throw new AgentHandoffScopeError(currentTarget);
+        }
+      }
       let scheduleWithRun: StoredSchedule;
       if (manual) {
         runId = randomUUID();
@@ -1042,11 +1043,14 @@ export class ScheduleService {
         } else {
           runError = error instanceof Error ? error.message : String(error);
         }
+        const executionAgentId =
+          this.runExecutionAgentIds.get(runId) ??
+          (schedule.target.type === "agent" ? schedule.target.agentId : null);
         await this.finishRun({
           scheduleId: schedule.id,
           runId,
           status: "failed",
-          agentId: null,
+          agentId: executionAgentId,
           output: null,
           error: runError,
           targetGone: error instanceof ScheduleTargetGoneError,
@@ -1057,6 +1061,7 @@ export class ScheduleService {
         }
       }
     } finally {
+      if (runId !== undefined) this.runExecutionAgentIds.delete(runId);
       this.runningScheduleIds.delete(schedule.id);
     }
   }
@@ -1215,6 +1220,7 @@ export class ScheduleService {
   ): Promise<ScheduleExecutionResult> {
     const wrappedPrompt = formatSystemNotificationPrompt(buildScheduleFireBody(schedule, runId));
     const targetAgentId = await this.resolveAgentTarget(targetAgentIdInput);
+    this.runExecutionAgentIds.set(runId, targetAgentId);
     if (pinnedAgentId !== undefined && targetAgentId !== pinnedAgentId) {
       throw new AgentHandoffScopeError(targetAgentId);
     }
@@ -1311,6 +1317,7 @@ export class ScheduleService {
       });
       const agent = created.snapshot;
       agentId = agent.id;
+      this.runExecutionAgentIds.set(runId, agentId);
       await this.recordRunWorkspace({
         scheduleId: schedule.id,
         runId,

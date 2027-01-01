@@ -286,7 +286,11 @@ export interface AgentMessageQueueStore {
   listPredecessorAgentIds(agentId: string): Promise<string[]>;
   migrateQueuedForBoundPredecessor(
     predecessorAgentId: string,
-    options?: { skipConflicts?: boolean },
+    options?: {
+      skipConflicts?: boolean;
+      expectedTargetAgentId?: string;
+      skipIds?: readonly string[];
+    },
   ): Promise<{
     targetAgentId: string;
     migratedRecords: PersistedQueuedMessage[];

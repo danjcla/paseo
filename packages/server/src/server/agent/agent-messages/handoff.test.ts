@@ -5,6 +5,7 @@ import { createTestLogger } from "../../../test-utils/test-logger.js";
 import { openDaemonDatabase, type DaemonDatabase } from "../../database/index.js";
 import { fingerprintRequest } from "../../message-receipts/index.js";
 import { createTestMessageReceipts } from "../../test-utils/receipt-stores.js";
+import { ArchivedAgentMessageError } from "../agent-prompt.js";
 import {
   agentMessageQueueSchema,
   createAgentMessageDelivery,
@@ -550,24 +551,24 @@ test("multi-hop bind computes hopCount=2, reconciles deduplicated receipts, skip
   const cItems = await delivery.list("c");
   expect(cItems.items.map((i) => i.id)).toEqual(["m-dup", "m-hop"]);
   expect(hopOnA.dispatched).toBeTruthy();
+  // P3: check the migrated item's own forwarding metadata while it is still durable in c's inbox.
+  const migratedReceipt = await delivery.enqueue({
+    recipientId: "c",
+    messageId: "m-hop",
+    text: "two hops",
+    source: peer,
+  });
+  expect(migratedReceipt).toMatchObject({
+    resolvedAgentId: "c",
+    forwardedFromAgentId: "a",
+    hopCount: 2,
+  });
   busy = false;
   await delivery.notifyTurnEnded("c");
   await expect(dupOnC.dispatched).resolves.toBe("turn_started");
   await expect(dupOnA.dispatched).resolves.toBe("turn_started");
   expect(dupDispatchCalls).toEqual(["turn_started"]);
   await expect(hopOnA.dispatched).resolves.toBe("turn_started");
-  // Check migrated item's own hopCount (not only a fresh enqueue).
-  const dupRetryOnA = await delivery.enqueue({
-    recipientId: "a",
-    messageId: "m-hop",
-    text: "two hops",
-    source: peer,
-  });
-  expect(dupRetryOnA).toMatchObject({
-    resolvedAgentId: "c",
-    forwardedFromAgentId: "a",
-    hopCount: 2,
-  });
 
   // Withdrawn item during redirected async store.enqueue must never appear in c's inbox.
   busy = true;
@@ -921,4 +922,437 @@ test("withdrawn redirected duplicate never deletes the successor's independently
     hopCount: 1,
   });
   await delivery.close();
+});
+
+test("transitive bind and handBack respect terminal archive fence and in-lane direct sends preserve order across fence", async () => {
+  const home = await createHome();
+  const db = openDb(home);
+  const store = createSqliteAgentMessageQueueStore(db);
+  let termStatus: "active" | "archived" = "active";
+  let onStatusCheck: (() => void) | undefined;
+  let releaseStatusGate!: () => void;
+  let gateNextStatus = false;
+  const delivered: string[] = [];
+  const delivery = createAgentMessageDelivery({
+    store,
+    paseoHome: home,
+    isRunning: () => false,
+    recipientStatus: async (id) => {
+      if (id === "t-term") {
+        if (gateNextStatus) {
+          gateNextStatus = false;
+          onStatusCheck?.();
+          await new Promise<void>((resolve) => {
+            releaseStatusGate = resolve;
+          });
+        }
+        return { status: termStatus };
+      }
+      return { status: "active" };
+    },
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      if (req.recipientId === "hb-pred") throw new Error("transient failure");
+      delivered.push(typeof req.prompt === "string" ? req.prompt : JSON.stringify(req.prompt));
+      return "turn_started";
+    },
+    onError: () => undefined,
+  });
+  await delivery.start();
+
+  // Finding 2a: transitive bind into a fenced terminal is refused without moving pred's rows.
+  await delivery.bindHandoff({
+    predecessorAgentId: "t-mid",
+    successorAgentId: "t-term",
+    handoffId: "h-mid-term",
+    epoch: 1,
+  });
+  await store.enqueue({
+    id: "m-trans-stay",
+    recipientId: "t-pred",
+    enqueuedAt: "2027-01-01T00:00:00.000Z",
+    text: "stay on pred",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+  });
+  const releaseTermFence = delivery.beginArchiveGuard("t-term");
+  const refusedTrans = await delivery.bindHandoff({
+    predecessorAgentId: "t-pred",
+    successorAgentId: "t-mid",
+    handoffId: "h-pred-mid",
+    epoch: 1,
+  });
+  expect(refusedTrans).toMatchObject({ ok: false, errorCode: "INVALID_HANDOFF" });
+  expect((await store.listByRecipient("t-pred")).map((r) => r.id)).toEqual(["m-trans-stay"]);
+  releaseTermFence();
+
+  // Finding 2b: live handBack does not migrate into a fenced terminal.
+  await delivery.close();
+  const homeHb = await createHome();
+  const dbHb = openDb(homeHb);
+  const storeHb = createSqliteAgentMessageQueueStore(dbHb);
+  let releaseDispatchFail!: () => void;
+  const dispatchFailGate = new Promise<void>((r) => {
+    releaseDispatchFail = r;
+  });
+  let hbDispatchEntered!: () => void;
+  const hbEntered = new Promise<void>((r) => {
+    hbDispatchEntered = r;
+  });
+  let hbBusy = false;
+  let hbFailOnce = true;
+  const deliveryHb = createAgentMessageDelivery({
+    store: storeHb,
+    paseoHome: homeHb,
+    isRunning: () => hbBusy,
+    recipientStatus: async () => ({ status: "active" }),
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      if (req.recipientId === "hb-pred" && hbFailOnce) {
+        hbFailOnce = false;
+        hbDispatchEntered();
+        await dispatchFailGate;
+        throw new Error("dispatch rejected");
+      }
+      return "turn_started";
+    },
+    onError: () => undefined,
+  });
+  await deliveryHb.start();
+  const hbPending = deliveryHb
+    .enqueue({
+      recipientId: "hb-pred",
+      messageId: "m-hb-fenced",
+      text: "must stay on pred when term fenced",
+      source: peer,
+    })
+    .catch(() => undefined);
+  await hbEntered;
+  hbBusy = true;
+  const hbBound = await deliveryHb.bindHandoff({
+    predecessorAgentId: "hb-pred",
+    successorAgentId: "t-term",
+    handoffId: "h-hb-fenced",
+    epoch: 1,
+  });
+  expect(hbBound.ok).toBe(true);
+  const releaseHbFence = deliveryHb.beginArchiveGuard("t-term");
+  releaseDispatchFail();
+  await hbPending;
+  await new Promise((r) => setTimeout(r, 25));
+  expect((await storeHb.listByRecipient("hb-pred")).map((r) => r.id)).toEqual(["m-hb-fenced"]);
+  expect((await storeHb.listByRecipient("hb-pred"))[0]?.state).toBe("queued");
+  expect((await storeHb.listByRecipient("t-term")).some((r) => r.id === "m-hb-fenced")).toBe(false);
+  releaseHbFence();
+  await deliveryHb.close();
+
+  // Finding 5a: two in-lane direct sends waiting across an archive fence preserve FIFO order.
+  const laneOrder: string[] = [];
+  let blockerEnteredResolve!: () => void;
+  const blockerEntered = new Promise<void>((r) => {
+    blockerEnteredResolve = r;
+  });
+  let releaseBlocker!: () => void;
+  const blockerGate = new Promise<void>((r) => {
+    releaseBlocker = r;
+  });
+  const delivery2 = createAgentMessageDelivery({
+    store,
+    paseoHome: home,
+    isRunning: () => false,
+    recipientStatus: async (id) => {
+      if (id === "t-term") {
+        if (gateNextStatus) {
+          gateNextStatus = false;
+          onStatusCheck?.();
+          await new Promise<void>((resolve) => {
+            releaseStatusGate = resolve;
+          });
+        }
+        return { status: termStatus };
+      }
+      return { status: "active" };
+    },
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async () => "turn_started",
+    onError: () => undefined,
+  });
+  await delivery2.start();
+  const blocker = delivery2.sendDirect({ recipientId: "ord-a", prompt: "block" }, async () => {
+    blockerEnteredResolve();
+    await blockerGate;
+    return { disposition: "turn_started", started: Promise.resolve() };
+  });
+  await blockerEntered;
+  const send1 = delivery2.sendDirect({ recipientId: "ord-a", prompt: "first" }, async () => {
+    laneOrder.push("first");
+    return { disposition: "turn_started", started: Promise.resolve() };
+  });
+  const send2 = delivery2.sendDirect({ recipientId: "ord-a", prompt: "second" }, async () => {
+    laneOrder.push("second");
+    return { disposition: "turn_started", started: Promise.resolve() };
+  });
+  const releaseOrdFence = delivery2.beginArchiveGuard("ord-a");
+  releaseBlocker();
+  await blocker;
+  await new Promise((r) => setTimeout(r, 20));
+  expect(laneOrder).toEqual([]);
+  releaseOrdFence();
+  await Promise.all([send1, send2]);
+  expect(laneOrder).toEqual(["first", "second"]);
+
+  // Finding 5b: enqueue re-checks archive fence raised during recipientStatus await.
+  let enteredStatus!: () => void;
+  const statusEntered = new Promise<void>((r) => {
+    enteredStatus = r;
+  });
+  onStatusCheck = enteredStatus;
+  gateNextStatus = true;
+  const enqueueDuringRecheck = delivery2.enqueue({
+    recipientId: "t-mid",
+    messageId: "m-recheck-fence",
+    text: "recheck",
+    source: peer,
+    unarchive: false,
+  });
+  await statusEntered;
+  const releaseSecondFence = delivery2.beginArchiveGuard("t-term");
+  releaseStatusGate();
+  await new Promise((r) => setTimeout(r, 15));
+  termStatus = "archived";
+  releaseSecondFence();
+  await expect(enqueueDuringRecheck).rejects.toThrow(/archived/i);
+  expect((await store.listByRecipient("t-term")).some((r) => r.id === "m-recheck-fence")).toBe(
+    false,
+  );
+  await delivery2.close();
+});
+
+test("redirected live duplicate colliding with pending dispatching owner fires callback once and matches owner settlement", async () => {
+  for (const outcome of ["resolve", "reject"] as const) {
+    const home = await createHome();
+    const db = openDb(home);
+    const baseStore = createSqliteAgentMessageQueueStore(db);
+    let releaseOwnerDispatch!: () => void;
+    const ownerDispatchGate = new Promise<void>((r) => {
+      releaseOwnerDispatch = r;
+    });
+    let ownerDispatchStarted!: () => void;
+    const ownerStarted = new Promise<void>((r) => {
+      ownerDispatchStarted = r;
+    });
+    let releaseDupSave!: () => void;
+    const dupSaveGate = new Promise<void>((r) => {
+      releaseDupSave = r;
+    });
+    let dupSaveIntercepted!: () => void;
+    const dupIntercepted = new Promise<void>((r) => {
+      dupSaveIntercepted = r;
+    });
+    const wrappedStore: AgentMessageQueueStore = {
+      ...baseStore,
+      async enqueue(input) {
+        if (input.recipientId === "dup-live-pred" && input.id === "m-live-dup") {
+          dupSaveIntercepted();
+          await dupSaveGate;
+          await baseStore.bindHandoff({
+            predecessorAgentId: "dup-live-pred",
+            successorAgentId: "dup-live-succ",
+            handoffId: `h-live-dup-${outcome}`,
+            epoch: 1,
+            boundAt: "2027-01-01T00:00:00.000Z",
+          });
+        }
+        return baseStore.enqueue(input);
+      },
+    };
+    const delivery = createAgentMessageDelivery({
+      store: wrappedStore,
+      paseoHome: home,
+      isRunning: () => false,
+      schedule: (_ms, cb) => {
+        const timer = setTimeout(cb, 5);
+        timer.unref?.();
+        return () => clearTimeout(timer);
+      },
+      dispatch: async () => {
+        ownerDispatchStarted();
+        await ownerDispatchGate;
+        if (outcome === "reject") throw new ArchivedAgentMessageError("dup-live-succ");
+        return "turn_started";
+      },
+      onError: () => undefined,
+    });
+    await delivery.start();
+    const ownerReceiptPromise = delivery.enqueue({
+      recipientId: "dup-live-succ",
+      messageId: "m-live-dup",
+      text: "live dup",
+      fingerprint: "fp-live",
+      source: peer,
+    });
+    await ownerStarted;
+    const dupCallbacks: string[] = [];
+    const dupReceiptPromise = delivery.enqueue({
+      recipientId: "dup-live-pred",
+      messageId: "m-live-dup",
+      text: "live dup",
+      fingerprint: "fp-live",
+      source: peer,
+      onDispatch: (disp) => dupCallbacks.push(disp),
+    });
+    await dupIntercepted;
+    releaseDupSave();
+    const dupReceipt = await dupReceiptPromise;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(dupCallbacks).toEqual([]);
+    releaseOwnerDispatch();
+    const ownerReceipt = await ownerReceiptPromise;
+    if (outcome === "resolve") {
+      await expect(ownerReceipt.dispatched).resolves.toBe("turn_started");
+      await expect(dupReceipt.dispatched).resolves.toBe("turn_started");
+      expect(dupCallbacks).toEqual(["turn_started"]);
+    } else {
+      await expect(ownerReceipt.dispatched).rejects.toBeInstanceOf(ArchivedAgentMessageError);
+      await expect(dupReceipt.dispatched).rejects.toBeInstanceOf(ArchivedAgentMessageError);
+      expect(dupCallbacks).toEqual([]);
+    }
+    await delivery.close();
+  }
+});
+
+test("unresolved dispatch tombstone defers matching live duplicate across restarts until evidence succeeds", async () => {
+  const home = await createHome();
+  const db = openDb(home);
+  const store = createSqliteAgentMessageQueueStore(db);
+  await store.enqueue({
+    id: "m-shared",
+    recipientId: "u-succ",
+    enqueuedAt: "2027-01-01T00:00:00.000Z",
+    text: "tombstoned dispatching",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-shared",
+  });
+  await store.markDispatching("u-succ", ["m-shared"], "2027-01-01T00:00:01.000Z");
+  await store.enqueue({
+    id: "m-shared",
+    recipientId: "u-pred",
+    enqueuedAt: "2027-01-01T00:00:02.000Z",
+    text: "live pred copy",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-shared",
+  });
+  await store.enqueue({
+    id: "m-other",
+    recipientId: "u-pred",
+    enqueuedAt: "2027-01-01T00:00:03.000Z",
+    text: "other migrates now",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+  });
+  await store.markDispatching("u-pred", ["m-shared", "m-other"], "2027-01-01T00:00:04.000Z");
+  await store.bindHandoff({
+    predecessorAgentId: "u-pred",
+    successorAgentId: "u-succ",
+    handoffId: "h-unresolved-tomb",
+    epoch: 1,
+    boundAt: "2027-01-01T00:00:05.000Z",
+  });
+
+  // Restart 1: evidence fails for u-succ; m-other migrates & delivers, m-shared stays preserved on u-pred.
+  const delivered1: Array<{ ids: readonly string[]; text: string }> = [];
+  const d1 = createAgentMessageDelivery({
+    store,
+    paseoHome: home,
+    isRunning: () => false,
+    recipientStatus: async (id) =>
+      id === "u-succ"
+        ? { status: "active", clearedMessageIds: ["m-shared"] }
+        : { status: "active" },
+    readDeliveryEvidence: async (id) => {
+      if (id === "u-succ") throw new Error("evidence offline");
+      return { matches: [], lastPrompt: null };
+    },
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      delivered1.push({
+        ids: req.messageIds,
+        text: typeof req.prompt === "string" ? req.prompt : JSON.stringify(req.prompt),
+      });
+      return "turn_started";
+    },
+    onError: () => undefined,
+  });
+  await d1.start();
+  await expect
+    .poll(() => delivered1.some((d) => d.ids.includes("m-other")), { timeout: 5_000 })
+    .toBe(true);
+  expect((await store.listByRecipient("u-pred")).map((r) => r.id)).toEqual(["m-shared"]);
+  await d1.close();
+
+  // Restart 2: evidence succeeds showing unsubmitted; u-succ tombstone purged, u-pred live m-shared migrates & delivers.
+  const delivered2: Array<{ ids: readonly string[]; text: string }> = [];
+  const d2 = createAgentMessageDelivery({
+    store,
+    paseoHome: home,
+    isRunning: () => false,
+    recipientStatus: async (id) =>
+      id === "u-succ"
+        ? { status: "active", clearedMessageIds: ["m-shared"] }
+        : { status: "active" },
+    readDeliveryEvidence: async () => ({ matches: [], lastPrompt: null }),
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      delivered2.push({
+        ids: req.messageIds,
+        text: typeof req.prompt === "string" ? req.prompt : JSON.stringify(req.prompt),
+      });
+      return "turn_started";
+    },
+    onError: () => undefined,
+  });
+  await d2.start();
+  await expect
+    .poll(() => delivered2.some((d) => d.ids.includes("m-shared")), { timeout: 5_000 })
+    .toBe(true);
+  expect(delivered2.find((d) => d.ids.includes("m-shared"))?.text).toContain("live pred copy");
+  await d2.close();
 });

@@ -14167,6 +14167,116 @@ test("archive admission fence blocks sends during migration/commit on live and u
   }
 });
 
+test("forced archive releases fence before notifying bound active predecessor so withdrawal notices never deadlock", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-archive-deadlock-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const store = createMemoryAgentMessageQueueStore();
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient() },
+    registry: storage,
+    logger,
+  });
+  const delivery = createAgentMessageDelivery({
+    store,
+    paseoHome: workdir,
+    isRunning: () => true,
+    recipientStatus: async (id) => {
+      const rec = await storage.get(id);
+      if (!rec) return { status: "deleted" };
+      return rec.archivedAt ? { status: "archived" } : { status: "active" };
+    },
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async () => "turn_started",
+    onError: () => undefined,
+  });
+  let dropNoticeError: unknown;
+  let dropNoticeDone = false;
+  delivery.onWithdrawn(async ({ recipientId, id, reason, source }) => {
+    if (reason !== "archived" || source?.kind !== "agent-message") return;
+    try {
+      await delivery.enqueue({
+        recipientId: source.agentId,
+        messageId: `undelivered:${recipientId}:${id}`,
+        text: `dropped ${id}`,
+        source: {
+          kind: "agent-notification",
+          agentId: recipientId,
+          serverId: "srv_local",
+          title: recipientId,
+          event: "agent_archived",
+        },
+        activeTurnBehavior: "steer",
+        unarchive: false,
+      });
+    } catch (error) {
+      dropNoticeError = error;
+    } finally {
+      dropNoticeDone = true;
+    }
+  });
+  manager.setArchivedQueueBoundary({
+    pendingIds: (id) => delivery.pendingMessageIds(id),
+    pendingSources: (id) => delivery.pendingMessageSources(id),
+    beginArchiveGuard: (id) => delivery.beginArchiveGuard(id),
+    checkArchiveAllowed: async (id) => {
+      const guard = await delivery.getArchiveQueueGuard(id);
+      return !guard.boundSuccessorId && guard.undeliveredCount > 0
+        ? { allowed: false, undeliveredCount: guard.undeliveredCount }
+        : { allowed: true };
+    },
+    migrateBoundPending: async (id) => {
+      await delivery.migrateQueuedForBoundPredecessor(id);
+    },
+    clearArchived: async (id, options) => {
+      await delivery.clearRecipient(id, "archived", options);
+      return { cleared: true };
+    },
+  });
+  try {
+    const pred = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Pred-Sender" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    const term = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Term-Receiver" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    const bound = await delivery.bindHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: term.id,
+      handoffId: "h-deadlock-check",
+      epoch: 1,
+    });
+    expect(bound.ok).toBe(true);
+    await delivery.enqueue({
+      recipientId: term.id,
+      messageId: "m-peer-dropped",
+      text: "peer message",
+      source: {
+        kind: "agent-message",
+        agentId: pred.id,
+        serverId: "srv_local",
+        title: "Pred-Sender",
+      },
+      unarchive: false,
+    });
+    await manager.archiveAgentForClient(term.id, { force: true });
+    expect((await storage.get(term.id))?.archivedAt).toBeTruthy();
+    expect(dropNoticeDone).toBe(true);
+    expect(dropNoticeError).toBeTruthy();
+    expect(await store.listByRecipient(term.id)).toEqual([]);
+  } finally {
+    await delivery.close().catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test("native archive and restore release the loaded session writer", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-native-archive-writer-"));
   class WriterClient extends NativeArchiveRecordingClient {

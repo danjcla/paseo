@@ -586,3 +586,172 @@ test("WS direct send propagates forwarding metadata when handoff binds after ing
     await daemon?.close();
   }
 }, 45_000);
+
+test("schedule scope requires both stored and terminal targets and filters historical runs across all responses", async () => {
+  const cwd = await createTempDir("agent-handoff-sched-history-");
+  const allowedDir = path.join(cwd, "allowed");
+  const outsideDir = path.join(cwd, "outside");
+  await Promise.all([mkdir(allowedDir), mkdir(outsideDir)]);
+
+  let releaseOutBBusy!: () => void;
+  const outBBusyGate = new Promise<void>((r) => {
+    releaseOutBBusy = r;
+  });
+  let outBBusyStarted!: () => void;
+  const outBStarted = new Promise<void>((r) => {
+    outBBusyStarted = r;
+  });
+
+  let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+  let admin: DaemonClient | undefined;
+  let scoped: DaemonClient | undefined;
+  let owner: ReturnType<typeof makeOwnerIpcClient> | undefined;
+  try {
+    daemon = await createTestPaseoDaemon({
+      paseoHomeRoot: path.join(cwd, "home"),
+      workDir: path.join(cwd, "static"),
+      cleanup: false,
+      pluginsEnabled: false,
+      agentClients: {
+        codex: createTestAgentClient("codex", {
+          async beforeTurnComplete(prompt) {
+            const text = typeof prompt === "string" ? prompt : JSON.stringify(prompt);
+            if (text.includes("HOLD_OUTB")) {
+              outBBusyStarted();
+              await outBBusyGate;
+            }
+          },
+        }),
+      },
+    });
+    owner = makeOwnerIpcClient(
+      daemon.ownerEndpoint!,
+      resolveDaemonVersion(import.meta.url),
+      "owner-handoff-sched-history",
+    );
+    await owner.connect();
+    admin = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      clientId: "cid_sched_hist_admin",
+    });
+    await admin.connect();
+    const beforeIds = new Set(
+      (await owner.listConnectedClients({ includeInternal: true })).sessions.map(
+        (s) => s.sessionId,
+      ),
+    );
+    scoped = new DaemonClient({
+      url: `ws://127.0.0.1:${daemon.port}/ws`,
+      clientId: "cid_sched_hist_scoped",
+    });
+    await scoped.connect();
+
+    const outPred = await admin.createAgent({ config: { provider: "codex", cwd: outsideDir } });
+    const inSucc = await admin.createAgent({ config: { provider: "codex", cwd: allowedDir } });
+    const inA = await admin.createAgent({ config: { provider: "codex", cwd: allowedDir } });
+    const outB = await admin.createAgent({ config: { provider: "codex", cwd: outsideDir } });
+    const inC = await admin.createAgent({ config: { provider: "codex", cwd: allowedDir } });
+
+    const { sessions } = await owner.listConnectedClients({ includeInternal: true });
+    const scopedSession = sessions.find((s) => !beforeIds.has(s.sessionId));
+    expect(scopedSession).toBeTruthy();
+    await owner.setAccessSessionScope(scopedSession!.sessionId, { pathPrefixes: [allowedDir] });
+
+    // Reverse-direction handoff: schedule stored on outPred cannot be accessed via inSucc.
+    const reverseSched = await admin.scheduleCreate({
+      prompt: "REVERSE_SCOPE",
+      cadence: { type: "every", everyMs: 3_600_000 },
+      target: { type: "agent", agentId: outPred.id },
+      runOnCreate: false,
+    });
+    const reverseId = reverseSched.schedule!.id;
+    expect(
+      (
+        await admin.bindAgentHandoff({
+          predecessorAgentId: outPred.id,
+          successorAgentId: inSucc.id,
+          handoffId: "h-reverse-scope",
+          epoch: 1,
+        })
+      ).ok,
+    ).toBe(true);
+    expect((await scoped.scheduleList()).schedules.map((s) => s.id)).not.toContain(reverseId);
+    await expect(scoped.scheduleInspect({ id: reverseId })).rejects.toMatchObject({
+      code: "access_denied",
+    });
+    await expect(scoped.scheduleLogs({ id: reverseId })).rejects.toMatchObject({
+      code: "access_denied",
+    });
+    await expect(
+      scoped.scheduleUpdate({ id: reverseId, prompt: "TAMPERED" }),
+    ).rejects.toMatchObject({ code: "access_denied" });
+    await expect(scoped.scheduleRunOnce({ id: reverseId })).rejects.toMatchObject({
+      code: "access_denied",
+    });
+
+    // 3-hop history filtering: inA -> outB (succeeded + failed runs) -> inC.
+    const histSched = await admin.scheduleCreate({
+      prompt: "HIST_SCOPE",
+      cadence: { type: "every", everyMs: 3_600_000 },
+      target: { type: "agent", agentId: inA.id },
+      runOnCreate: false,
+    });
+    const histId = histSched.schedule!.id;
+    expect(
+      (
+        await admin.bindAgentHandoff({
+          predecessorAgentId: inA.id,
+          successorAgentId: outB.id,
+          handoffId: "h-hist-ab",
+          epoch: 1,
+        })
+      ).ok,
+    ).toBe(true);
+    await admin.scheduleRunOnce({ id: histId });
+    await admin.sendMessage(outB.id, "HOLD_OUTB");
+    await outBStarted;
+    await admin.scheduleRunOnce({ id: histId });
+    releaseOutBBusy();
+    await admin.waitForFinish(outB.id, 10_000);
+    const adminRunsBefore = (await admin.scheduleLogs({ id: histId })).runs;
+    expect(adminRunsBefore.some((r) => r.agentId === outB.id && r.status === "succeeded")).toBe(
+      true,
+    );
+    expect(adminRunsBefore.some((r) => r.agentId === outB.id && r.status === "failed")).toBe(true);
+
+    expect(
+      (
+        await admin.bindAgentHandoff({
+          predecessorAgentId: outB.id,
+          successorAgentId: inC.id,
+          handoffId: "h-hist-bc",
+          epoch: 1,
+        })
+      ).ok,
+    ).toBe(true);
+
+    // Now both stored inA and terminal inC are in scope; outB succeeded and failed runs must stay hidden.
+    const inspected = await scoped.scheduleInspect({ id: histId });
+    expect(inspected.schedule?.runs.some((r) => r.agentId === outB.id)).toBe(false);
+    const logs = await scoped.scheduleLogs({ id: histId });
+    expect(logs.runs.some((r) => r.agentId === outB.id)).toBe(false);
+    const updated = await scoped.scheduleUpdate({ id: histId, prompt: "HIST_SCOPE_UPDATED" });
+    expect(updated.schedule?.runs.some((r) => r.agentId === outB.id)).toBe(false);
+    const ranOnce = await scoped.scheduleRunOnce({ id: histId });
+    expect(ranOnce.schedule?.runs.some((r) => r.agentId === outB.id)).toBe(false);
+    expect(
+      ranOnce.schedule?.runs.some((r) => r.agentId === inC.id && r.status === "succeeded"),
+    ).toBe(true);
+    const adminLogsAfter = (await admin.scheduleLogs({ id: histId })).runs;
+    expect(adminLogsAfter.some((r) => r.agentId === outB.id && r.status === "succeeded")).toBe(
+      true,
+    );
+    expect(adminLogsAfter.some((r) => r.agentId === outB.id && r.status === "failed")).toBe(true);
+  } finally {
+    releaseOutBBusy();
+    await scoped?.close();
+    await admin?.close();
+    await owner?.close();
+    await daemon?.close();
+  }
+}, 45_000);

@@ -797,7 +797,11 @@ export interface ArchivedQueueBoundary {
   /** Clears the recipient's durable queue on archive and reports whether storage succeeded. */
   clearArchived(
     agentId: string,
-    options?: { actorAgentId?: string; recipientTitle?: string | null },
+    options?: {
+      actorAgentId?: string;
+      recipientTitle?: string | null;
+      onDurableCleared?: () => void;
+    },
   ): Promise<{ cleared: true } | { cleared: false; unclearedIds: readonly string[] }>;
 }
 
@@ -5195,6 +5199,26 @@ export class AgentManager {
     return archivedRecord;
   }
 
+  private buildClearArchivedOptions(context?: AgentArchivedContext):
+    | {
+        actorAgentId?: string;
+        recipientTitle?: string | null;
+        onDurableCleared?: () => void;
+      }
+    | undefined {
+    if (!context) return undefined;
+    const hasFields =
+      Boolean(context.actorAgentId) ||
+      context.title !== undefined ||
+      Boolean(context.onBoundaryCleared);
+    if (!hasFields) return undefined;
+    return {
+      ...(context.actorAgentId ? { actorAgentId: context.actorAgentId } : {}),
+      ...(context.title !== undefined ? { recipientTitle: context.title } : {}),
+      ...(context.onBoundaryCleared ? { onDurableCleared: context.onBoundaryCleared } : {}),
+    };
+  }
+
   private async clearArchivedQueueBoundary(
     agentId: string,
     context?: AgentArchivedContext,
@@ -5217,14 +5241,7 @@ export class AgentManager {
     let cleared = false;
     let unclearedIds: readonly string[] = [];
     try {
-      const options =
-        context?.actorAgentId || context?.title !== undefined
-          ? {
-              ...(context?.actorAgentId ? { actorAgentId: context.actorAgentId } : {}),
-              ...(context?.title !== undefined ? { recipientTitle: context.title } : {}),
-            }
-          : undefined;
-      const result = await boundary.clearArchived(agentId, options);
+      const result = await boundary.clearArchived(agentId, this.buildClearArchivedOptions(context));
       cleared = result.cleared;
       if (!result.cleared) unclearedIds = result.unclearedIds;
     } catch (error) {

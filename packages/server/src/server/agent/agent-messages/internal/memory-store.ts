@@ -93,13 +93,14 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
   function hasMigrationFingerprintConflictSync(
     predecessorAgentId: string,
     targetAgentId: string,
+    skipIds?: ReadonlySet<string>,
   ): boolean {
     const predState = queues.get(predecessorAgentId);
     if (!predState) return false;
     const targetItems = queues.get(targetAgentId)?.items ?? [];
     const targetById = new Map(targetItems.map((item) => [item.id, item]));
     for (const item of predState.items) {
-      if (item.state !== "queued") continue;
+      if (item.state !== "queued" || skipIds?.has(item.id)) continue;
       const existing = targetById.get(item.id);
       if (existing && existing.fingerprint !== item.fingerprint) {
         return true;
@@ -129,6 +130,7 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     predecessorAgentId: string,
     targetAgentId: string,
     skipConflicts = false,
+    skipIds?: ReadonlySet<string>,
   ): {
     migratedRecords: PersistedQueuedMessage[];
     deduplicatedIds: string[];
@@ -141,7 +143,9 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     if (!predState) {
       return { migratedRecords: [], deduplicatedIds: [], conflictedIds: [] };
     }
-    const queued = predState.items.filter((item) => item.state === "queued");
+    const queued = predState.items.filter(
+      (item) => item.state === "queued" && !skipIds?.has(item.id),
+    );
     if (queued.length === 0) {
       return { migratedRecords: [], deduplicatedIds: [], conflictedIds: [] };
     }
@@ -156,7 +160,7 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     const remainingPredItems: PersistedQueuedMessage[] = [];
 
     for (const item of predState.items) {
-      if (item.state !== "queued") {
+      if (item.state !== "queued" || skipIds?.has(item.id)) {
         remainingPredItems.push(cloneQueuedMessage(item));
         continue;
       }
@@ -421,12 +425,23 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
     async migrateQueuedForBoundPredecessor(predecessorAgentId, options) {
       assertValidRecipientId(predecessorAgentId);
       const skipConflicts = Boolean(options?.skipConflicts);
+      const skipIdSet = options?.skipIds?.length ? new Set(options.skipIds) : undefined;
       return runExclusive(async () => {
         const resolved = resolveHandoffTargetSync(predecessorAgentId);
         if (resolved.hopCount === 0) return null;
         if (
+          options?.expectedTargetAgentId !== undefined &&
+          resolved.resolvedAgentId !== options.expectedTargetAgentId
+        ) {
+          throw new Error("handoff_migration_target_changed");
+        }
+        if (
           !skipConflicts &&
-          hasMigrationFingerprintConflictSync(predecessorAgentId, resolved.resolvedAgentId)
+          hasMigrationFingerprintConflictSync(
+            predecessorAgentId,
+            resolved.resolvedAgentId,
+            skipIdSet,
+          )
         ) {
           throw new Error("handoff_migration_fingerprint_conflict");
         }
@@ -434,6 +449,7 @@ export function createMemoryAgentMessageQueueStore(): AgentMessageQueueStore {
           predecessorAgentId,
           resolved.resolvedAgentId,
           skipConflicts,
+          skipIdSet,
         );
         return {
           targetAgentId: resolved.resolvedAgentId,

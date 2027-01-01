@@ -238,14 +238,18 @@ export function createSessionScopeResolver(deps: SessionScopeResolverDeps): Sess
   };
   const resolveScheduleAgentId = (agentId: string): string =>
     deps.resolveHandoffAgentId?.(agentId) ?? agentId;
-  const allowsScheduleTarget = async (target: ScheduleScopeTarget): Promise<boolean> =>
-    target.type === "agent"
-      ? allowsAgentId(resolveScheduleAgentId(target.agentId))
-      : allowsRawPath(target.cwd);
-  const allowsScheduleTargetSync = (target: ScheduleScopeTarget): boolean =>
-    target.type === "agent"
-      ? allowsAgentIdSync(resolveScheduleAgentId(target.agentId))
-      : allowsRawPath(target.cwd);
+  const allowsScheduleTarget = async (target: ScheduleScopeTarget): Promise<boolean> => {
+    if (target.type !== "agent") return allowsRawPath(target.cwd);
+    const resolved = resolveScheduleAgentId(target.agentId);
+    if (!(await allowsAgentId(target.agentId))) return false;
+    return resolved === target.agentId ? true : allowsAgentId(resolved);
+  };
+  const allowsScheduleTargetSync = (target: ScheduleScopeTarget): boolean => {
+    if (target.type !== "agent") return allowsRawPath(target.cwd);
+    const resolved = resolveScheduleAgentId(target.agentId);
+    if (!allowsAgentIdSync(target.agentId)) return false;
+    return resolved === target.agentId ? true : allowsAgentIdSync(resolved);
+  };
   return {
     authorization: deps.authorization,
     refresh,
@@ -906,6 +910,75 @@ type OutboundScopePolicy<T extends SessionOutboundMessage["type"]> =
   | "handled_elsewhere"
   | OutboundFilter<T>;
 
+type ScopedScheduleRun = Extract<
+  SessionOutboundMessage,
+  { type: "schedule/logs/response" }
+>["payload"]["runs"][number];
+
+function filterScopedScheduleRuns(
+  runs: readonly ScopedScheduleRun[],
+  ctx: SessionScopeResolver,
+): ScopedScheduleRun[] {
+  return runs.filter(
+    (run) =>
+      (!run.agentId || ctx.allowsAgentIdSync(run.agentId)) &&
+      (!run.workspaceId || ctx.allowsWorkspaceId(run.workspaceId)),
+  );
+}
+
+function projectScopedStoredSchedule<
+  T extends Extract<
+    SessionOutboundMessage,
+    {
+      type: "schedule/inspect/response" | "schedule/run-once/response" | "schedule/update/response";
+    }
+  >,
+>(msg: T, ctx: SessionScopeResolver): T {
+  const schedule = msg.payload.schedule;
+  if (!schedule) return msg;
+  if (!ctx.allowsScheduleTargetSync(toScheduleScopeTarget(schedule.target))) {
+    return {
+      ...msg,
+      payload: {
+        requestId: msg.payload.requestId,
+        schedule: null,
+        error: "Schedule is outside session scope",
+      },
+    };
+  }
+  return {
+    ...msg,
+    payload: {
+      ...msg.payload,
+      schedule: {
+        ...schedule,
+        runs: filterScopedScheduleRuns(schedule.runs, ctx),
+      },
+    },
+  };
+}
+
+function projectScopedScheduleSummary<
+  T extends Extract<
+    SessionOutboundMessage,
+    { type: "schedule/pause/response" | "schedule/resume/response" }
+  >,
+>(msg: T, ctx: SessionScopeResolver): T {
+  const schedule = msg.payload.schedule;
+  if (!schedule) return msg;
+  if (!ctx.allowsScheduleTargetSync(toScheduleScopeTarget(schedule.target))) {
+    return {
+      ...msg,
+      payload: {
+        requestId: msg.payload.requestId,
+        schedule: null,
+        error: "Schedule is outside session scope",
+      },
+    };
+  }
+  return msg;
+}
+
 const OUTBOUND_FILTERS: {
   [T in SessionOutboundMessage["type"]]: OutboundScopePolicy<T>;
 } = {
@@ -1257,30 +1330,7 @@ const OUTBOUND_FILTERS: {
   rpc_error: "unrestricted",
   "schedule/create/response": "unrestricted",
   "schedule/delete/response": "unrestricted",
-  "schedule/inspect/response": (msg, ctx) => {
-    const schedule = msg.payload.schedule;
-    if (!schedule) return msg;
-    if (!ctx.allowsScheduleTargetSync(toScheduleScopeTarget(schedule.target))) {
-      return {
-        ...msg,
-        payload: {
-          requestId: msg.payload.requestId,
-          schedule: null,
-          error: "Schedule is outside session scope",
-        },
-      };
-    }
-    return {
-      ...msg,
-      payload: {
-        ...msg.payload,
-        schedule: {
-          ...schedule,
-          runs: schedule.runs.filter((run) => !run.agentId || ctx.allowsAgentIdSync(run.agentId)),
-        },
-      },
-    };
-  },
+  "schedule/inspect/response": (msg, ctx) => projectScopedStoredSchedule(msg, ctx),
   "schedule/list/response": (msg, ctx) => ({
     ...msg,
     payload: {
@@ -1294,36 +1344,13 @@ const OUTBOUND_FILTERS: {
     ...msg,
     payload: {
       ...msg.payload,
-      runs: msg.payload.runs.filter((run) => !run.agentId || ctx.allowsAgentIdSync(run.agentId)),
+      runs: filterScopedScheduleRuns(msg.payload.runs, ctx),
     },
   }),
-  "schedule/pause/response": "unrestricted",
-  "schedule/resume/response": "unrestricted",
-  "schedule/run-once/response": (msg, ctx) => {
-    const schedule = msg.payload.schedule;
-    if (!schedule) return msg;
-    if (!ctx.allowsScheduleTargetSync(toScheduleScopeTarget(schedule.target))) {
-      return {
-        ...msg,
-        payload: {
-          requestId: msg.payload.requestId,
-          schedule: null,
-          error: "Schedule is outside session scope",
-        },
-      };
-    }
-    return {
-      ...msg,
-      payload: {
-        ...msg.payload,
-        schedule: {
-          ...schedule,
-          runs: schedule.runs.filter((run) => !run.agentId || ctx.allowsAgentIdSync(run.agentId)),
-        },
-      },
-    };
-  },
-  "schedule/update/response": "unrestricted",
+  "schedule/pause/response": (msg, ctx) => projectScopedScheduleSummary(msg, ctx),
+  "schedule/resume/response": (msg, ctx) => projectScopedScheduleSummary(msg, ctx),
+  "schedule/run-once/response": (msg, ctx) => projectScopedStoredSchedule(msg, ctx),
+  "schedule/update/response": (msg, ctx) => projectScopedStoredSchedule(msg, ctx),
   script_status_update: (msg, ctx) => (ctx.allowsWorkspaceId(msg.payload.workspaceId) ? msg : null),
   send_agent_message_response: "unrestricted",
   "session.events.set_subscription.response": "unrestricted",
