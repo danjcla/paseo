@@ -758,4 +758,36 @@ describe("LocalSpeechWorkerClient (serial dispatch, coalescing, purge, and timeo
 
     client.shutdown();
   });
+
+  it("closes a turn-detection session immediately if closed while connect() is in flight", async () => {
+    const { client, workers } = createClient();
+    const provider = new WorkerBackedTurnDetectionProvider(client);
+    const session = provider.createSession({ logger: pino({ level: "silent" }) });
+
+    const connect = session.connect();
+    const createRequest = workers[0].sent[0];
+    expect(createRequest).toMatchObject({ type: "session.create", kind: "vad" });
+
+    session.close();
+    workers[0].respond(createRequest, { requiredSampleRate: 16000 });
+    await connect;
+    await waitForMicrotasks();
+
+    expect(workers[0].sent).toContainEqual(
+      expect.objectContaining({ type: "session.close", sessionId: createRequest.sessionId }),
+    );
+    client.shutdown();
+  });
+
+  it("does not create a worker session when connect() is called after close() on turn-detection", async () => {
+    const { client, workers } = createClient();
+    const provider = new WorkerBackedTurnDetectionProvider(client);
+    const session = provider.createSession({ logger: pino({ level: "silent" }) });
+
+    session.close();
+    await session.connect();
+
+    expect(workers).toHaveLength(0);
+    client.shutdown();
+  });
 });
