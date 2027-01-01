@@ -14277,6 +14277,159 @@ test("forced archive releases fence before notifying bound active predecessor so
   }
 });
 
+test("non-forced archive refuses when predecessor retains a row skipped for an unresolved terminal tombstone", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-manager-archive-tombstone-"));
+  const storage = new AgentStorage(join(workdir, "agents"), logger);
+  const store = createMemoryAgentMessageQueueStore();
+  const manager = new AgentManager({
+    clients: { codex: new TestAgentClient() },
+    registry: storage,
+    logger,
+  });
+  let delivery: ReturnType<typeof createAgentMessageDelivery> | undefined;
+  let delivery2: ReturnType<typeof createAgentMessageDelivery> | undefined;
+  try {
+    const pred = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Pred-Tomb" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    const succ = await manager.createAgent(
+      { provider: "codex", cwd: workdir, title: "Succ-Tomb" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    await store.enqueue({
+      id: "m-shared",
+      recipientId: succ.id,
+      enqueuedAt: "2027-01-01T00:00:00.000Z",
+      text: "tombstoned on succ",
+      attachments: [],
+      source: { kind: "agent-message", agentId: "worker" },
+      unarchive: false,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      fingerprint: "fp-shared",
+    });
+    await store.markDispatching(succ.id, ["m-shared"], "2027-01-01T00:00:01.000Z");
+    await store.enqueue({
+      id: "m-shared",
+      recipientId: pred.id,
+      enqueuedAt: "2027-01-01T00:00:02.000Z",
+      text: "live pred copy",
+      attachments: [],
+      source: { kind: "agent-message", agentId: "worker" },
+      unarchive: false,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      fingerprint: "fp-shared",
+    });
+    await store.markDispatching(pred.id, ["m-shared"], "2027-01-01T00:00:03.000Z");
+    const bound = await store.bindHandoff({
+      predecessorAgentId: pred.id,
+      successorAgentId: succ.id,
+      handoffId: "h-archive-tombstone",
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:04.000Z",
+    });
+    expect(bound.ok).toBe(true);
+
+    delivery = createAgentMessageDelivery({
+      store,
+      paseoHome: workdir,
+      isRunning: () => false,
+      recipientStatus: async (id) =>
+        id === succ.id
+          ? { status: "active", clearedMessageIds: ["m-shared"] }
+          : { status: "active" },
+      readDeliveryEvidence: async (id) => {
+        if (id === succ.id) throw new Error("evidence offline");
+        return { matches: [], lastPrompt: null };
+      },
+      schedule: (_ms, cb) => {
+        const timer = setTimeout(cb, 5);
+        timer.unref?.();
+        return () => clearTimeout(timer);
+      },
+      dispatch: async () => "turn_started",
+      onError: () => undefined,
+    });
+    const withdrawnEvents: Array<{ recipientId: string; id: string; reason: string }> = [];
+    delivery.onWithdrawn((event) => {
+      withdrawnEvents.push({
+        recipientId: event.recipientId,
+        id: event.id,
+        reason: event.reason,
+      });
+    });
+    await delivery.start();
+    expect((await store.listByRecipient(pred.id)).map((r) => r.id)).toEqual(["m-shared"]);
+
+    manager.setArchivedQueueBoundary({
+      pendingIds: (id) => delivery!.pendingMessageIds(id),
+      pendingSources: (id) => delivery!.pendingMessageSources(id),
+      beginArchiveGuard: (id) => delivery!.beginArchiveGuard(id),
+      checkArchiveAllowed: async (id) => {
+        const guard = await delivery!.getArchiveQueueGuard(id);
+        return !guard.boundSuccessorId && guard.undeliveredCount > 0
+          ? { allowed: false, undeliveredCount: guard.undeliveredCount }
+          : { allowed: true };
+      },
+      migrateBoundPending: async (id) => {
+        await delivery!.migrateQueuedForBoundPredecessor(id);
+      },
+      clearArchived: async (id, options) => {
+        await delivery!.clearRecipient(id, "archived", options);
+        return { cleared: true };
+      },
+    });
+
+    await expect(manager.archiveAgentForClient(pred.id)).rejects.toMatchObject({
+      code: "AGENT_QUEUE_NONEMPTY",
+      undeliveredCount: 1,
+    });
+    const predRecord = await storage.get(pred.id);
+    expect(predRecord?.archivedAt).toBeUndefined();
+    expect(predRecord?.archivedQueueIds).toBeUndefined();
+    expect(withdrawnEvents).toEqual([]);
+    expect((await store.listByRecipient(pred.id)).map((r) => r.id)).toEqual(["m-shared"]);
+    await delivery.close();
+    delivery = undefined;
+
+    // Restart 2: evidence confirms unsubmitted; m-shared migrates and dispatches on succ.
+    const succDispatched: string[] = [];
+    delivery2 = createAgentMessageDelivery({
+      store,
+      paseoHome: workdir,
+      isRunning: () => false,
+      recipientStatus: async (id) =>
+        id === succ.id
+          ? { status: "active", clearedMessageIds: ["m-shared"] }
+          : { status: "active" },
+      readDeliveryEvidence: async () => ({ matches: [], lastPrompt: null }),
+      schedule: (_ms, cb) => {
+        const timer = setTimeout(cb, 5);
+        timer.unref?.();
+        return () => clearTimeout(timer);
+      },
+      dispatch: async (req) => {
+        if (req.recipientId === succ.id) succDispatched.push(...req.messageIds);
+        return "turn_started";
+      },
+      onError: () => undefined,
+    });
+    await delivery2.start();
+    await expect.poll(() => succDispatched.includes("m-shared"), { timeout: 5_000 }).toBe(true);
+    expect(await store.listByRecipient(pred.id)).toEqual([]);
+  } finally {
+    await delivery?.close().catch(() => undefined);
+    await delivery2?.close().catch(() => undefined);
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
 test("native archive and restore release the loaded session writer", async () => {
   const workdir = mkdtempSync(join(tmpdir(), "agent-native-archive-writer-"));
   class WriterClient extends NativeArchiveRecordingClient {

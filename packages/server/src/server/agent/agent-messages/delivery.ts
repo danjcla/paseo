@@ -795,17 +795,17 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   const unclearedIds = new Map<string, Set<string>>();
   const unresolvedTombstonesByRecipient = new Map<string, Set<string>>();
 
-  function mergeUnresolvedSkipIds(
-    targetAgentId: string,
+  function mergeUnresolvedSkipIdsForRoute(
+    routeAgentIds: readonly string[],
     extra?: readonly string[],
   ): string[] | undefined {
-    const tracked = unresolvedTombstonesByRecipient.get(targetAgentId);
-    if (!tracked?.size && !extra?.length) return undefined;
-    const merged = new Set<string>(tracked);
-    if (extra) {
-      for (const id of extra) merged.add(id);
+    const merged = new Set<string>(extra);
+    for (const agentId of routeAgentIds) {
+      const tracked = unresolvedTombstonesByRecipient.get(agentId);
+      if (!tracked) continue;
+      for (const id of tracked) merged.add(id);
     }
-    return Array.from(merged);
+    return merged.size > 0 ? Array.from(merged) : undefined;
   }
 
   function clearUnresolvedTombstone(recipientId: string, id: string): void {
@@ -1490,27 +1490,42 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return "relocated";
   }
 
-  function resolveHandoffTargetSync(startAgentId: string): {
+  function resolveHandoffChainSync(startAgentId: string): {
     resolvedAgentId: string;
     hopCount: number;
+    chain: string[];
   } {
     const visited = new Set<string>([startAgentId]);
+    const chain = [startAgentId];
     let current = startAgentId;
     let hopCount = 0;
     while (hopCount < MAX_HANDOFF_HOPS) {
       const next = handoffLinks.get(current);
       if (!next || visited.has(next)) break;
       visited.add(next);
+      chain.push(next);
       current = next;
       hopCount += 1;
     }
-    return { resolvedAgentId: current, hopCount };
+    return { resolvedAgentId: current, hopCount, chain };
   }
 
-  async function countUndelivered(agentId: string): Promise<number> {
+  function resolveHandoffTargetSync(startAgentId: string): {
+    resolvedAgentId: string;
+    hopCount: number;
+  } {
+    const { resolvedAgentId, hopCount } = resolveHandoffChainSync(startAgentId);
+    return { resolvedAgentId, hopCount };
+  }
+
+  async function countUndelivered(agentId: string, filter?: ReadonlySet<string>): Promise<number> {
     const ids = new Set<string>();
-    for (const record of await store.listByRecipient(agentId)) ids.add(record.id);
-    for (const message of inboxes.get(agentId)?.messages ?? []) ids.add(message.id);
+    for (const record of await store.listByRecipient(agentId)) {
+      if (!filter || filter.has(record.id)) ids.add(record.id);
+    }
+    for (const message of inboxes.get(agentId)?.messages ?? []) {
+      if (!filter || filter.has(message.id)) ids.add(message.id);
+    }
     return ids.size;
   }
 
@@ -1524,17 +1539,25 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   function runTrackedStoreMigration(
     predecessorAgentId: string,
     expectedTargetAgentId: string,
-    options?: { skipConflicts?: boolean; skipIds?: readonly string[] },
+    options?: {
+      skipConflicts?: boolean;
+      skipIds?: readonly string[];
+      routeAgentIds?: readonly string[];
+    },
   ): Promise<{
     targetAgentId: string;
     migratedRecords: PersistedQueuedMessage[];
     deduplicatedIds: string[];
     conflictedIds: string[];
   } | null> {
-    const skipIds = mergeUnresolvedSkipIds(expectedTargetAgentId, options?.skipIds);
+    const routeIds = options?.routeAgentIds ?? [
+      ...resolveHandoffChainSync(predecessorAgentId).chain.slice(1),
+      expectedTargetAgentId,
+    ];
+    const skipIds = mergeUnresolvedSkipIdsForRoute(routeIds, options?.skipIds);
     const promise = store
       .migrateQueuedForBoundPredecessor(predecessorAgentId, {
-        ...options,
+        ...(options?.skipConflicts !== undefined ? { skipConflicts: options.skipConflicts } : {}),
         ...(skipIds ? { skipIds } : {}),
         expectedTargetAgentId,
       })
@@ -1569,6 +1592,33 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     return promise;
   }
 
+  async function syncHandoffChainFromStore(recipientId: string): Promise<void> {
+    const storeTarget = await store.resolveHandoffTarget(recipientId).catch(() => null);
+    if (!storeTarget) return;
+    for (let i = 0; i < storeTarget.chain.length - 1; i += 1) {
+      handoffLinks.set(storeTarget.chain[i]!, storeTarget.chain[i + 1]!);
+    }
+  }
+
+  function scheduleDeferredPredecessorMigrations(agentId: string): void {
+    const queue: Array<{ id: string; depth: number }> = [{ id: agentId, depth: 0 }];
+    const seen = new Set<string>([agentId]);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth >= MAX_HANDOFF_HOPS) continue;
+      for (const [predId, succId] of handoffLinks) {
+        if (succId !== current.id || seen.has(predId)) continue;
+        seen.add(predId);
+        queue.push({ id: predId, depth: current.depth + 1 });
+        if ((inboxes.get(predId)?.messages.length ?? 0) > 0) {
+          run(predId, async () => {
+            await migrateDeferredBoundInbox(predId);
+          });
+        }
+      }
+    }
+  }
+
   function scheduleBoundMigrationAfterFence(recipientId: string, terminalId: string): void {
     if (closed || pendingBoundFenceRetries.has(recipientId)) return;
     pendingBoundFenceRetries.add(recipientId);
@@ -1592,27 +1642,36 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     recipientId: string,
     ids: readonly string[] = [],
   ): Promise<boolean> {
-    const terminalId = resolveHandoffTargetSync(recipientId).resolvedAgentId;
-    if (terminalId === recipientId) return false;
-    if ((archivingFence.get(terminalId) ?? 0) > 0) {
-      scheduleBoundMigrationAfterFence(recipientId, terminalId);
-      return true;
-    }
-    try {
-      if (!(await isRecipientActiveAndUnfenced(terminalId))) {
-        if ((archivingFence.get(terminalId) ?? 0) > 0) {
-          scheduleBoundMigrationAfterFence(recipientId, terminalId);
-        }
-        return true;
-      }
-      if (resolveHandoffTargetSync(recipientId).resolvedAgentId !== terminalId) return true;
+    for (let attemptIndex = 0; attemptIndex <= MAX_HANDOFF_HOPS; attemptIndex += 1) {
+      const route = resolveHandoffChainSync(recipientId);
+      const terminalId = route.resolvedAgentId;
+      if (terminalId === recipientId) return false;
       if ((archivingFence.get(terminalId) ?? 0) > 0) {
         scheduleBoundMigrationAfterFence(recipientId, terminalId);
         return true;
       }
-      await runTrackedStoreMigration(recipientId, terminalId, { skipConflicts: true });
-    } catch (error) {
-      report(error, recipientId, ids);
+      try {
+        const active = await isRecipientActiveAndUnfenced(terminalId);
+        const latestRoute = resolveHandoffChainSync(recipientId);
+        if (latestRoute.resolvedAgentId !== terminalId) continue;
+        if ((archivingFence.get(terminalId) ?? 0) > 0) {
+          scheduleBoundMigrationAfterFence(recipientId, terminalId);
+          return true;
+        }
+        if (!active) return true;
+        await runTrackedStoreMigration(recipientId, terminalId, {
+          skipConflicts: true,
+          routeAgentIds: latestRoute.chain.slice(1),
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof Error && error.message === "handoff_migration_target_changed") {
+          await syncHandoffChainFromStore(recipientId);
+          continue;
+        }
+        report(error, recipientId, ids);
+        return true;
+      }
     }
     return true;
   }
@@ -2694,6 +2753,23 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     if (idx >= 0) q.splice(idx, 1);
   }
 
+  async function loadPredecessorRows(
+    predIds: readonly string[],
+    deliveredIds: readonly string[],
+  ): Promise<{ rowsByPred: Map<string, PersistedQueuedMessage[]>; anyReadFailed: boolean }> {
+    const rowsByPred = new Map<string, PersistedQueuedMessage[]>();
+    let anyReadFailed = false;
+    for (const predId of predIds) {
+      try {
+        rowsByPred.set(predId, await store.listByRecipient(predId));
+      } catch (error) {
+        anyReadFailed = true;
+        report(error, predId, deliveredIds);
+      }
+    }
+    return { rowsByPred, anyReadFailed };
+  }
+
   async function settlePredecessorDuplicatesForDelivered(
     recipientId: string,
     deliveredRecords: readonly PersistedQueuedMessage[],
@@ -2702,22 +2778,20 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
   ): Promise<Set<string>> {
     const failedIds = new Set<string>();
     if (!deliveredRecords.length) return failedIds;
+    const deliveredIds = deliveredRecords.map((record) => record.id);
     let predIds: string[];
     try {
       predIds = await store.listPredecessorAgentIds(recipientId);
     } catch (error) {
-      report(
-        error,
-        recipientId,
-        deliveredRecords.map((record) => record.id),
-      );
-      for (const record of deliveredRecords) failedIds.add(record.id);
+      report(error, recipientId, deliveredIds);
+      for (const id of deliveredIds) failedIds.add(id);
       return failedIds;
     }
     if (!predIds.length) return failedIds;
-    const rowsByPred = new Map<string, PersistedQueuedMessage[]>();
-    for (const predId of predIds) {
-      rowsByPred.set(predId, await store.listByRecipient(predId));
+    const { rowsByPred, anyReadFailed } = await loadPredecessorRows(predIds, deliveredIds);
+    if (anyReadFailed) {
+      for (const id of deliveredIds) failedIds.add(id);
+      return failedIds;
     }
     for (const record of deliveredRecords) {
       for (const predId of predIds) {
@@ -3382,12 +3456,12 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
 
   async function migrateBoundRecipientAtStartup(
     recipientId: string,
-    targetAgentId: string,
+    routeAgentIds: readonly string[],
     records: PersistedQueuedMessage[],
     restoreQueues: Map<string, PersistedQueuedMessage[]>,
   ): Promise<void> {
     try {
-      const skipIds = mergeUnresolvedSkipIds(targetAgentId);
+      const skipIds = mergeUnresolvedSkipIdsForRoute(routeAgentIds);
       const migrated = await store.migrateQueuedForBoundPredecessor(recipientId, {
         skipConflicts: true,
         ...(skipIds ? { skipIds } : {}),
@@ -3464,7 +3538,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     }
     await migrateBoundRecipientAtStartup(
       recipientId,
-      resolved.resolvedAgentId,
+      resolved.chain.slice(1),
       records,
       restoreQueues,
     );
@@ -4076,8 +4150,8 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         effectiveExpectedTarget,
       );
       if (livenessError) return livenessError;
-      const latestTerminalId = resolveHandoffTargetSync(input.successorAgentId).resolvedAgentId;
-      if (latestTerminalId !== effectiveExpectedTarget) {
+      const latestRoute = resolveHandoffChainSync(input.successorAgentId);
+      if (latestRoute.resolvedAgentId !== effectiveExpectedTarget) {
         return {
           ok: false,
           errorCode: "HANDOFF_CONFLICT",
@@ -4094,7 +4168,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
           error: "Successor agent is currently being archived",
         };
       }
-      const skipIds = mergeUnresolvedSkipIds(effectiveExpectedTarget, input.skipIds);
+      const skipIds = mergeUnresolvedSkipIdsForRoute(latestRoute.chain, input.skipIds);
       const promise = store
         .bindHandoff({
           ...input,
@@ -4111,6 +4185,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
               result.migratedRecords,
               result.deduplicatedIds,
             );
+            scheduleDeferredPredecessorMigrations(result.predecessorAgentId);
           }
           return result;
         });
@@ -4163,7 +4238,17 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         return refuseOrEmpty();
       }
       try {
-        return await runTrackedStoreMigration(predecessorAgentId, terminalId, options);
+        const migrated = await runTrackedStoreMigration(predecessorAgentId, terminalId, {
+          ...options,
+          routeAgentIds: resolved.chain.slice(1),
+        });
+        if (!options?.skipConflicts) {
+          const remaining = await countUndelivered(predecessorAgentId);
+          if (remaining > 0) {
+            throw new AgentQueueNonEmptyError(predecessorAgentId, remaining);
+          }
+        }
+        return migrated;
       } catch (error) {
         if (error instanceof Error && error.message === "handoff_migration_target_changed") {
           return refuseOrEmpty();
@@ -4193,16 +4278,18 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
         report(error, agentId);
       }
       if (resolved) {
+        const protectedIds = new Set(
+          mergeUnresolvedSkipIdsForRoute([agentId, ...resolved.chain.slice(1)]) ?? [],
+        );
+        if (protectedIds.size > 0) {
+          const blockedCount = await countUndelivered(agentId, protectedIds);
+          if (blockedCount > 0) {
+            return { boundSuccessorId: null, undeliveredCount: blockedCount };
+          }
+        }
         return { boundSuccessorId: resolved.resolvedAgentId, undeliveredCount: 0 };
       }
-      const ids = new Set<string>();
-      for (const record of await store.listByRecipient(agentId)) {
-        ids.add(record.id);
-      }
-      for (const message of inboxes.get(agentId)?.messages ?? []) {
-        ids.add(message.id);
-      }
-      return { boundSuccessorId: null, undeliveredCount: ids.size };
+      return { boundSuccessorId: null, undeliveredCount: await countUndelivered(agentId) };
     },
     withdrawPending(recipientId, matches) {
       const withdrawn = (inboxes.get(recipientId)?.messages ?? []).filter(

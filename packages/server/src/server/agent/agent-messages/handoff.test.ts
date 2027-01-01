@@ -8,6 +8,7 @@ import { createTestMessageReceipts } from "../../test-utils/receipt-stores.js";
 import { ArchivedAgentMessageError } from "../agent-prompt.js";
 import {
   AgentHandoffScopeError,
+  AgentQueueNonEmptyError,
   agentMessageQueueSchema,
   createAgentMessageDelivery,
   createSqliteAgentMessageQueueStore,
@@ -1353,6 +1354,25 @@ test("unresolved dispatch tombstone defers matching live duplicate across restar
       .toBe(true);
     expect((await store.listByRecipient("u-pred")).map((r) => r.id)).toEqual(["m-shared"]);
 
+    // Finding 1 (R4): non-forced archive boundary refuses while skipped live row remains protected.
+    const withdrawnEvents: Array<{ recipientId: string; id: string; reason: string }> = [];
+    d1.onWithdrawn((event) => {
+      withdrawnEvents.push({
+        recipientId: event.recipientId,
+        id: event.id,
+        reason: event.reason,
+      });
+    });
+    expect(await d1.getArchiveQueueGuard("u-pred")).toEqual({
+      boundSuccessorId: null,
+      undeliveredCount: 1,
+    });
+    await expect(d1.migrateQueuedForBoundPredecessor("u-pred")).rejects.toBeInstanceOf(
+      AgentQueueNonEmptyError,
+    );
+    expect((await store.listByRecipient("u-pred")).map((r) => r.id)).toEqual(["m-shared"]);
+    expect(withdrawnEvents).toEqual([]);
+
     // Finding 4: idempotent bind retry between restarts must NOT consume the protected duplicate.
     const retryBind = await d1.bindHandoff({
       predecessorAgentId: "u-pred",
@@ -1575,4 +1595,581 @@ test("enqueueMessage and sendDirect have no unguarded microtask gap after fence 
     }
   }
   await delivery.close();
+});
+
+test("route extension preserves intermediate tombstone protection across restarts and archive guard", async () => {
+  for (const evidenceOutcome of ["unsubmitted", "delivered"] as const) {
+    const home = await createHome();
+    const db = openDb(home);
+    const store = createSqliteAgentMessageQueueStore(db);
+    await store.enqueue({
+      id: "m-shared",
+      recipientId: "u-b",
+      enqueuedAt: "2027-01-01T00:00:00.000Z",
+      text: "tombstoned on b",
+      attachments: [],
+      source: peer,
+      unarchive: false,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      fingerprint: "fp-shared",
+    });
+    await store.markDispatching("u-b", ["m-shared"], "2027-01-01T00:00:01.000Z");
+    await store.enqueue({
+      id: "m-shared",
+      recipientId: "u-a",
+      enqueuedAt: "2027-01-01T00:00:02.000Z",
+      text: "live pred copy",
+      attachments: [],
+      source: peer,
+      unarchive: false,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+      fingerprint: "fp-shared",
+    });
+    await store.enqueue({
+      id: "m-unrelated",
+      recipientId: "u-a",
+      enqueuedAt: "2027-01-01T00:00:03.000Z",
+      text: "unrelated migrates now",
+      attachments: [],
+      source: peer,
+      unarchive: false,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+    });
+    await store.enqueue({
+      id: "m-b-move",
+      recipientId: "u-b",
+      enqueuedAt: "2027-01-01T00:00:03.500Z",
+      text: "b queued moves to c",
+      attachments: [],
+      source: peer,
+      unarchive: false,
+      clearPendingPermissions: false,
+      urgency: null,
+      held: false,
+    });
+    await store.markDispatching("u-a", ["m-shared", "m-unrelated"], "2027-01-01T00:00:04.000Z");
+    await store.bindHandoff({
+      predecessorAgentId: "u-a",
+      successorAgentId: "u-b",
+      handoffId: `h-ext-ab-${evidenceOutcome}`,
+      epoch: 1,
+      boundAt: "2027-01-01T00:00:05.000Z",
+    });
+
+    const delivered1: Array<{ recipientId: string; ids: readonly string[]; text: string }> = [];
+    let uBBusy = true;
+    const d1 = createAgentMessageDelivery({
+      store,
+      paseoHome: home,
+      isRunning: (id) => id === "u-b" && uBBusy,
+      recipientStatus: async (id) =>
+        id === "u-b" ? { status: "active", clearedMessageIds: ["m-shared"] } : { status: "active" },
+      readDeliveryEvidence: async (id) => {
+        if (id === "u-b") throw new Error("evidence offline");
+        return { matches: [], lastPrompt: null };
+      },
+      schedule: (_ms, cb) => {
+        const timer = setTimeout(cb, 5);
+        timer.unref?.();
+        return () => clearTimeout(timer);
+      },
+      dispatch: async (req) => {
+        delivered1.push({
+          recipientId: req.recipientId,
+          ids: req.messageIds,
+          text: typeof req.prompt === "string" ? req.prompt : JSON.stringify(req.prompt),
+        });
+        return "turn_started";
+      },
+      onError: () => undefined,
+    });
+    await d1.start();
+    // Wait until m-unrelated migrated off u-a onto (busy) u-b, while m-shared stayed protected on u-a.
+    await expect
+      .poll(async () => (await store.listByRecipient("u-b")).some((r) => r.id === "m-unrelated"), {
+        timeout: 5_000,
+      })
+      .toBe(true);
+    expect((await store.listByRecipient("u-a")).map((r) => r.id)).toEqual(["m-shared"]);
+
+    // Extend route u-b -> u-c: u-b's unrelated queued rows move to u-c, while u-a's m-shared stays protected.
+    const ext = await d1.bindHandoff({
+      predecessorAgentId: "u-b",
+      successorAgentId: "u-c",
+      handoffId: `h-ext-bc-${evidenceOutcome}`,
+      epoch: 1,
+    });
+    expect(ext.ok).toBe(true);
+    uBBusy = false;
+    await expect
+      .poll(
+        () =>
+          delivered1.some((d) => d.recipientId === "u-c" && d.ids.includes("m-b-move")) &&
+          delivered1.some((d) => d.recipientId === "u-c" && d.ids.includes("m-unrelated")),
+        { timeout: 5_000 },
+      )
+      .toBe(true);
+
+    const retry = await d1.bindHandoff({
+      predecessorAgentId: "u-a",
+      successorAgentId: "u-b",
+      handoffId: `h-ext-ab-${evidenceOutcome}`,
+      epoch: 1,
+    });
+    expect(retry).toMatchObject({ ok: true, idempotent: true, migratedRecords: [] });
+    expect((await store.listByRecipient("u-a")).map((r) => r.id)).toEqual(["m-shared"]);
+    expect((await store.listByRecipient("u-b")).map((r) => r.id)).toEqual(["m-shared"]);
+    expect(delivered1.some((d) => d.recipientId === "u-c" && d.ids.includes("m-shared"))).toBe(
+      false,
+    );
+    expect(await d1.getArchiveQueueGuard("u-a")).toEqual({
+      boundSuccessorId: null,
+      undeliveredCount: 1,
+    });
+    await d1.close();
+
+    // Restart 2: evidence resolves on u-b.
+    const delivered2: Array<{ recipientId: string; ids: readonly string[]; text: string }> = [];
+    const onDeliveredRows: Array<{ recipientId: string; id: string }> = [];
+    const d2 = createAgentMessageDelivery({
+      store,
+      paseoHome: home,
+      isRunning: () => false,
+      recipientStatus: async (id) =>
+        id === "u-b" ? { status: "active", clearedMessageIds: ["m-shared"] } : { status: "active" },
+      readDeliveryEvidence: async () =>
+        evidenceOutcome === "delivered"
+          ? {
+              matches: [
+                {
+                  type: "user_message",
+                  text: "tombstoned on b",
+                  clientMessageId: "m-shared",
+                },
+              ],
+              lastPrompt: null,
+            }
+          : { matches: [], lastPrompt: null },
+      onDelivered: async (record) => {
+        onDeliveredRows.push({ recipientId: record.recipientId, id: record.id });
+      },
+      schedule: (_ms, cb) => {
+        const timer = setTimeout(cb, 5);
+        timer.unref?.();
+        return () => clearTimeout(timer);
+      },
+      dispatch: async (req) => {
+        delivered2.push({
+          recipientId: req.recipientId,
+          ids: req.messageIds,
+          text: typeof req.prompt === "string" ? req.prompt : JSON.stringify(req.prompt),
+        });
+        return "turn_started";
+      },
+      onError: () => undefined,
+    });
+    await d2.start();
+    if (evidenceOutcome === "unsubmitted") {
+      await expect
+        .poll(() => delivered2.some((d) => d.recipientId === "u-c" && d.ids.includes("m-shared")), {
+          timeout: 5_000,
+        })
+        .toBe(true);
+      expect(delivered2.find((d) => d.ids.includes("m-shared"))?.text).toContain("live pred copy");
+    } else {
+      await new Promise((r) => setTimeout(r, 30));
+      expect(delivered2).toEqual([]);
+      expect(onDeliveredRows).toContainEqual({ recipientId: "u-b", id: "m-shared" });
+      expect(onDeliveredRows).toContainEqual({ recipientId: "u-a", id: "m-shared" });
+    }
+    expect(await store.listByRecipient("u-a")).toEqual([]);
+    expect(await store.listByRecipient("u-b")).toEqual([]);
+    expect(await store.listByRecipient("u-c")).toEqual([]);
+    await d2.close();
+  }
+});
+
+test("deferred hand-back retries across terminal drift during status read and store target-CAS conflict", async () => {
+  // Subcase A: B -> C binds and C is fenced while handBack("A") waits on recipientStatus("B").
+  const homeA = await createHome();
+  const dbA = openDb(homeA);
+  const storeA = createSqliteAgentMessageQueueStore(dbA);
+  let releaseDispatchFail!: () => void;
+  const dispatchFailGate = new Promise<void>((r) => {
+    releaseDispatchFail = r;
+  });
+  let dispatchEntered!: () => void;
+  const enteredDispatch = new Promise<void>((r) => {
+    dispatchEntered = r;
+  });
+  let releaseStatusB!: () => void;
+  const statusBGate = new Promise<void>((r) => {
+    releaseStatusB = r;
+  });
+  let statusBEntered!: () => void;
+  const enteredStatusB = new Promise<void>((r) => {
+    statusBEntered = r;
+  });
+  let gateStatusB = false;
+  let aBusy = false;
+  let aFailOnce = true;
+  const dispatchesA = { a: 0, b: 0, c: 0 };
+  const cIdsA: string[] = [];
+  const deliveryA = createAgentMessageDelivery({
+    store: storeA,
+    paseoHome: homeA,
+    isRunning: () => aBusy,
+    recipientStatus: async (id) => {
+      if (id === "drift-b" && gateStatusB) {
+        gateStatusB = false;
+        statusBEntered();
+        await statusBGate;
+      }
+      return { status: "active" };
+    },
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      if (req.recipientId === "drift-a") {
+        dispatchesA.a += 1;
+        if (aFailOnce) {
+          aFailOnce = false;
+          dispatchEntered();
+          await dispatchFailGate;
+          throw new Error("dispatch rejected");
+        }
+        throw new Error("bound predecessor must never retry");
+      }
+      if (req.recipientId === "drift-b") dispatchesA.b += 1;
+      if (req.recipientId === "drift-c") {
+        dispatchesA.c += 1;
+        cIdsA.push(...req.messageIds);
+      }
+      return "turn_started";
+    },
+    onError: () => undefined,
+  });
+  await deliveryA.start();
+  const pendingA = deliveryA
+    .enqueue({
+      recipientId: "drift-a",
+      messageId: "m-drift-status",
+      text: "follow drift",
+      source: peer,
+    })
+    .catch(() => undefined);
+  await enteredDispatch;
+  aBusy = true;
+  expect(
+    (
+      await deliveryA.bindHandoff({
+        predecessorAgentId: "drift-a",
+        successorAgentId: "drift-b",
+        handoffId: "h-drift-ab",
+        epoch: 1,
+      })
+    ).ok,
+  ).toBe(true);
+  gateStatusB = true;
+  releaseDispatchFail();
+  await enteredStatusB;
+  expect(
+    (
+      await deliveryA.bindHandoff({
+        predecessorAgentId: "drift-b",
+        successorAgentId: "drift-c",
+        handoffId: "h-drift-bc",
+        epoch: 1,
+      })
+    ).ok,
+  ).toBe(true);
+  const releaseFenceC = deliveryA.beginArchiveGuard("drift-c");
+  aBusy = false;
+  releaseStatusB();
+  await pendingA;
+  await new Promise((r) => setTimeout(r, 25));
+  expect(dispatchesA).toEqual({ a: 1, b: 0, c: 0 });
+  expect((await storeA.listByRecipient("drift-a")).map((r) => r.id)).toEqual(["m-drift-status"]);
+  releaseFenceC();
+  await expect.poll(() => cIdsA.includes("m-drift-status"), { timeout: 5_000 }).toBe(true);
+  expect(dispatchesA.a).toBe(1);
+  expect(dispatchesA.b).toBe(0);
+  expect(await storeA.listByRecipient("drift-a")).toEqual([]);
+  await deliveryA.close();
+
+  // Subcase B: B -> C binds directly in the store right before migration, triggering target-CAS conflict.
+  const homeB = await createHome();
+  const dbB = openDb(homeB);
+  const baseStoreB = createSqliteAgentMessageQueueStore(dbB);
+  let casInjected = false;
+  const wrappedStoreB: AgentMessageQueueStore = {
+    ...baseStoreB,
+    async migrateQueuedForBoundPredecessor(predecessorAgentId, options) {
+      if (
+        !casInjected &&
+        predecessorAgentId === "cas-a" &&
+        options?.expectedTargetAgentId === "cas-b"
+      ) {
+        casInjected = true;
+        await baseStoreB.bindHandoff({
+          predecessorAgentId: "cas-b",
+          successorAgentId: "cas-c",
+          handoffId: "h-cas-bc",
+          epoch: 1,
+          boundAt: "2027-01-01T00:00:00.000Z",
+        });
+      }
+      return baseStoreB.migrateQueuedForBoundPredecessor(predecessorAgentId, options);
+    },
+  };
+  let releaseCasFail!: () => void;
+  const casFailGate = new Promise<void>((r) => {
+    releaseCasFail = r;
+  });
+  let casDispatchEntered!: () => void;
+  const enteredCasDispatch = new Promise<void>((r) => {
+    casDispatchEntered = r;
+  });
+  let casFailOnce = true;
+  const dispatchesB = { a: 0, b: 0, c: 0 };
+  const cIdsB: string[] = [];
+  const deliveryB = createAgentMessageDelivery({
+    store: wrappedStoreB,
+    paseoHome: homeB,
+    isRunning: () => false,
+    recipientStatus: async () => ({ status: "active" }),
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      if (req.recipientId === "cas-a") {
+        dispatchesB.a += 1;
+        if (casFailOnce) {
+          casFailOnce = false;
+          casDispatchEntered();
+          await casFailGate;
+          throw new Error("dispatch rejected");
+        }
+        throw new Error("bound predecessor must never retry");
+      }
+      if (req.recipientId === "cas-b") dispatchesB.b += 1;
+      if (req.recipientId === "cas-c") {
+        dispatchesB.c += 1;
+        cIdsB.push(...req.messageIds);
+      }
+      return "turn_started";
+    },
+    onError: () => undefined,
+  });
+  await deliveryB.start();
+  const pendingB = deliveryB
+    .enqueue({
+      recipientId: "cas-a",
+      messageId: "m-drift-cas",
+      text: "follow cas drift",
+      source: peer,
+    })
+    .catch(() => undefined);
+  await enteredCasDispatch;
+  expect(
+    (
+      await deliveryB.bindHandoff({
+        predecessorAgentId: "cas-a",
+        successorAgentId: "cas-b",
+        handoffId: "h-cas-ab",
+        epoch: 1,
+      })
+    ).ok,
+  ).toBe(true);
+  releaseCasFail();
+  await pendingB;
+  await expect.poll(() => cIdsB.includes("m-drift-cas"), { timeout: 5_000 }).toBe(true);
+  expect(casInjected).toBe(true);
+  expect(dispatchesB.a).toBe(1);
+  expect(dispatchesB.b).toBe(0);
+  expect(await baseStoreB.listByRecipient("cas-a")).toEqual([]);
+  await deliveryB.close();
+});
+
+test("predecessor-row read failure during tombstone settlement keeps both copies and does not abort startup", async () => {
+  const home = await createHome();
+  const db = openDb(home);
+  const baseStore = createSqliteAgentMessageQueueStore(db);
+  await baseStore.enqueue({
+    id: "m-shared",
+    recipientId: "r-succ",
+    enqueuedAt: "2027-01-01T00:00:00.000Z",
+    text: "delivered tombstoned",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-read-fail",
+  });
+  await baseStore.markDispatching("r-succ", ["m-shared"], "2027-01-01T00:00:01.000Z");
+  await baseStore.enqueue({
+    id: "m-shared",
+    recipientId: "r-pred",
+    enqueuedAt: "2027-01-01T00:00:02.000Z",
+    text: "pred duplicate",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+    fingerprint: "fp-read-fail",
+  });
+  await baseStore.markDispatching("r-pred", ["m-shared"], "2027-01-01T00:00:02.500Z");
+  await baseStore.enqueue({
+    id: "m-unrelated",
+    recipientId: "r-unrelated",
+    enqueuedAt: "2027-01-01T00:00:03.000Z",
+    text: "still restores",
+    attachments: [],
+    source: peer,
+    unarchive: false,
+    clearPendingPermissions: false,
+    urgency: null,
+    held: false,
+  });
+  await baseStore.bindHandoff({
+    predecessorAgentId: "r-pred",
+    successorAgentId: "r-succ",
+    handoffId: "h-read-fail",
+    epoch: 1,
+    boundAt: "2027-01-01T00:00:04.000Z",
+  });
+
+  // Restart 1: listByRecipient("r-pred") fails during tombstone settlement.
+  const wrappedStore: AgentMessageQueueStore = {
+    ...baseStore,
+    async listByRecipient(recipientId) {
+      if (recipientId === "r-pred") {
+        throw new Error("pred read failed");
+      }
+      return baseStore.listByRecipient(recipientId);
+    },
+  };
+  const errors1: Array<{ recipientId: string; messageIds: readonly string[] }> = [];
+  const delivered1: Array<{ recipientId: string; ids: readonly string[] }> = [];
+  const d1 = createAgentMessageDelivery({
+    store: wrappedStore,
+    paseoHome: home,
+    isRunning: () => false,
+    recipientStatus: async (id) =>
+      id === "r-succ"
+        ? { status: "active", clearedMessageIds: ["m-shared"] }
+        : { status: "active" },
+    readDeliveryEvidence: async (id) =>
+      id === "r-succ"
+        ? {
+            matches: [
+              {
+                type: "user_message",
+                text: "delivered tombstoned",
+                clientMessageId: "m-shared",
+              },
+            ],
+            lastPrompt: null,
+          }
+        : { matches: [], lastPrompt: null },
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      delivered1.push({ recipientId: req.recipientId, ids: req.messageIds });
+      return "turn_started";
+    },
+    onError: (_error, ctx) => {
+      errors1.push({ recipientId: ctx.recipientId, messageIds: ctx.messageIds });
+    },
+  });
+  await d1.start();
+  await expect
+    .poll(
+      () =>
+        delivered1.some((d) => d.recipientId === "r-unrelated" && d.ids.includes("m-unrelated")),
+      { timeout: 5_000 },
+    )
+    .toBe(true);
+  expect(errors1.some((e) => e.recipientId === "r-pred" && e.messageIds.includes("m-shared"))).toBe(
+    true,
+  );
+  expect(delivered1.some((d) => d.ids.includes("m-shared"))).toBe(false);
+  expect((await baseStore.listByRecipient("r-pred")).map((r) => r.id)).toEqual(["m-shared"]);
+  expect((await baseStore.listByRecipient("r-succ")).map((r) => r.id)).toEqual(["m-shared"]);
+
+  const retry = await d1.bindHandoff({
+    predecessorAgentId: "r-pred",
+    successorAgentId: "r-succ",
+    handoffId: "h-read-fail",
+    epoch: 1,
+  });
+  expect(retry).toMatchObject({ ok: true, idempotent: true, migratedRecords: [] });
+  expect((await baseStore.listByRecipient("r-pred")).map((r) => r.id)).toEqual(["m-shared"]);
+  expect((await baseStore.listByRecipient("r-succ")).map((r) => r.id)).toEqual(["m-shared"]);
+  await d1.close();
+
+  // Restart 2: healthy store settles both copies with zero dispatches.
+  const delivered2: Array<{ recipientId: string; ids: readonly string[] }> = [];
+  const onDeliveredRows: Array<{ recipientId: string; id: string }> = [];
+  const d2 = createAgentMessageDelivery({
+    store: baseStore,
+    paseoHome: home,
+    isRunning: () => false,
+    recipientStatus: async (id) =>
+      id === "r-succ"
+        ? { status: "active", clearedMessageIds: ["m-shared"] }
+        : { status: "active" },
+    readDeliveryEvidence: async (id) =>
+      id === "r-succ"
+        ? {
+            matches: [
+              {
+                type: "user_message",
+                text: "delivered tombstoned",
+                clientMessageId: "m-shared",
+              },
+            ],
+            lastPrompt: null,
+          }
+        : { matches: [], lastPrompt: null },
+    onDelivered: async (record) => {
+      onDeliveredRows.push({ recipientId: record.recipientId, id: record.id });
+    },
+    schedule: (_ms, cb) => {
+      const timer = setTimeout(cb, 5);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    },
+    dispatch: async (req) => {
+      delivered2.push({ recipientId: req.recipientId, ids: req.messageIds });
+      return "turn_started";
+    },
+    onError: () => undefined,
+  });
+  await d2.start();
+  await new Promise((r) => setTimeout(r, 30));
+  expect(delivered2).toEqual([]);
+  expect(onDeliveredRows).toContainEqual({ recipientId: "r-succ", id: "m-shared" });
+  expect(onDeliveredRows).toContainEqual({ recipientId: "r-pred", id: "m-shared" });
+  expect(await baseStore.listByRecipient("r-pred")).toEqual([]);
+  expect(await baseStore.listByRecipient("r-succ")).toEqual([]);
+  await d2.close();
 });
