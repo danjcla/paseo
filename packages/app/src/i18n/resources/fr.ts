@@ -2877,6 +2877,8 @@ export const fr: TranslationResources = {
         hostNotFound: "Hôte introuvable. Vérifiez le nom d’hôte et réessayez.",
         hostUnreachable: "Hôte inaccessible. Vérifiez votre réseau et votre pare-feu.",
         tlsError: "Erreur TLS. Désactivez SSL sauf si HTTPS est configuré devant cet hôte.",
+        tlsShortnameError:
+          "Erreur TLS. Les certificats nécessitent généralement un nom de domaine complet (par exemple machine.tailnet.ts.net), ou désactivez SSL si cet hôte n’utilise pas HTTPS.",
         unableToConnect:
           "Impossible de se connecter. Vérifiez l’adresse, le port et que cet hôte est joignable.",
         details: "Détails : {{detail}}",

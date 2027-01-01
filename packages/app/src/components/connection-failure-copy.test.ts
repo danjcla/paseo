@@ -13,12 +13,13 @@ const labels = {
   hostNotFound: "DNS failure",
   hostUnreachable: "unreachable",
   tlsError: "TLS failure",
+  tlsShortnameError: "TLS shortname hint",
   unableToConnect: "connection failure",
 };
 
-function failure(message: string) {
+function failure(message: string, endpoint = "tcp://example.test:443?ssl=true") {
   return buildConnectionFailureCopy({
-    endpoint: "tcp://example.test:443?ssl=true",
+    endpoint,
     error: new DaemonConnectionTestError(message, {
       reason: "transport error",
       lastError: message,
@@ -68,5 +69,26 @@ describe("direct connection failure copy", () => {
     ["unexpected transport failure", labels.unableToConnect],
   ])("classifies %s", (message, expected) => {
     expect(failure(message).detail).toBe(expected);
+  });
+
+  it("hints a full domain name on TLS failure for single-label hostnames", () => {
+    expect(failure("TLSV1_ALERT_INTERNAL_ERROR", "tcp://vps-hub:7263?ssl=true").detail).toBe(
+      labels.tlsShortnameError,
+    );
+  });
+
+  it.each([
+    "tcp://vps-hub.tailnet.ts.net:7263?ssl=true",
+    "tcp://localhost:7263?ssl=true",
+    "tcp://100.64.0.1:7263?ssl=true",
+    "tcp://[::1]:7263?ssl=true",
+  ])("keeps generic TLS copy for %s", (endpoint) => {
+    expect(failure("TLSV1_ALERT_INTERNAL_ERROR", endpoint).detail).toBe(labels.tlsError);
+  });
+
+  it("keeps non-TLS failure copy for single-label hostnames", () => {
+    expect(failure("connect ECONNREFUSED", "tcp://vps-hub:7263?ssl=true").detail).toBe(
+      labels.refused,
+    );
   });
 });

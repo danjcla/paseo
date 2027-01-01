@@ -2819,6 +2819,8 @@ export const ko: TranslationResources = {
         hostNotFound: "호스트를 찾을 수 없습니다. 호스트 이름을 확인하고 다시 시도하세요.",
         hostUnreachable: "호스트에 연결할 수 없습니다. 네트워크와 방화벽을 확인하세요.",
         tlsError: "TLS 오류. 이 호스트 앞에 HTTPS가 구성되어 있지 않다면 SSL을 끄세요.",
+        tlsShortnameError:
+          "TLS 오류. 인증서는 보통 전체 도메인 이름(예: machine.tailnet.ts.net)이 필요하며, 이 호스트에서 HTTPS를 사용하지 않으면 SSL을 끄세요.",
         unableToConnect:
           "연결할 수 없습니다. 주소, 포트 및 이 호스트에 연결할 수 있는지 확인하세요.",
         details: "세부 정보: {{detail}}",

@@ -2828,6 +2828,8 @@ export const ptBR: TranslationResources = {
         hostUnreachable: "Host inacessível. Verifique sua rede e firewall.",
         tlsError:
           "Erro de TLS. Desative o SSL, a menos que você tenha HTTPS configurado na frente deste host.",
+        tlsShortnameError:
+          "Erro de TLS. Os certificados geralmente exigem um nome de domínio completo (por exemplo, machine.tailnet.ts.net), ou desative o SSL se este host não usar HTTPS.",
         unableToConnect:
           "Não é possível conectar. Verifique o endereço, a porta e se este host está acessível.",
         details: "Detalhes: {{detail}}",

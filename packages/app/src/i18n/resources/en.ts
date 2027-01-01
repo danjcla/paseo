@@ -2812,6 +2812,8 @@ export const en = {
         hostNotFound: "Host not found. Check the hostname and try again.",
         hostUnreachable: "Host is unreachable. Check your network and firewall.",
         tlsError: "TLS error. Turn off SSL unless you have HTTPS configured in front of this host.",
+        tlsShortnameError:
+          "TLS error. Certificates usually require a full domain name (e.g. machine.tailnet.ts.net), or turn off SSL if this host does not use HTTPS.",
         unableToConnect: "Can't connect. Check the address, port, and that this host is reachable.",
         details: "Details: {{detail}}",
       },

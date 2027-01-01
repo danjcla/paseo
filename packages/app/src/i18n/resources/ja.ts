@@ -2829,6 +2829,8 @@ export const ja: TranslationResources = {
           "ホストに到達できません。ネットワークとファイアウォールを確認してください。",
         tlsError:
           "TLSエラー。このホストの前に HTTPS を構成していない場合は、SSL をオフにしてください。",
+        tlsShortnameError:
+          "TLSエラー。証明書には通常、完全修飾ドメイン名（例: machine.tailnet.ts.net）が必要です。このホストでHTTPSを使用していない場合はSSLをオフにしてください。",
         unableToConnect:
           "接続できません。アドレス、ポート、およびこのホストに到達できるかを確認してください。",
         details: "詳細: {{detail}}",

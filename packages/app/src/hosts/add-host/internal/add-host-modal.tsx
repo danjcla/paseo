@@ -67,6 +67,7 @@ interface DirectConnectionFailureLabels extends DirectConnectionLabels {
   hostNotFound: string;
   hostUnreachable: string;
   tlsError: string;
+  tlsShortnameError: string;
   unableToConnect: string;
 }
 
@@ -171,6 +172,7 @@ function AddHostModalContent({ visible, onClose, onCancel, onSaved, attempt }: A
       hostNotFound: t("pairing.direct.errors.hostNotFound"),
       hostUnreachable: t("pairing.direct.errors.hostUnreachable"),
       tlsError: t("pairing.direct.errors.tlsError"),
+      tlsShortnameError: t("pairing.direct.errors.tlsShortnameError"),
       unableToConnect: t("pairing.direct.errors.unableToConnect"),
     }),
     [t],

@@ -2858,6 +2858,8 @@ export const ar: TranslationResources = {
         hostNotFound: "لم يتم العثور على Host. تحقق من اسم المضيف وحاول مرة أخرى.",
         hostUnreachable: "Host غير قابل للوصول. تحقق من شبكتك وجدار الحماية.",
         tlsError: "خطأ TLS. أوقف SSL ما لم يكن لديك HTTPS مضبوطًا أمام هذا المضيف.",
+        tlsShortnameError:
+          "خطأ TLS. تتطلب الشهادات عادةً اسم نطاق كامل (مثل machine.tailnet.ts.net)، أو أوقف SSL إذا لم يكن هذا المضيف يستخدم HTTPS.",
         unableToConnect:
           "تعذّر الاتصال. تحقق من العنوان والمنفذ وتأكد من إمكانية الوصول إلى هذا المضيف.",
         details: "التفاصيل:{{detail}}",

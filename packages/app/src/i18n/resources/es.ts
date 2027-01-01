@@ -2848,6 +2848,8 @@ export const es: TranslationResources = {
         hostUnreachable: "Hostes inalcanzable. Verifique su red y firewall.",
         tlsError:
           "Error de TLS. Desactiva SSL salvo que tengas HTTPS configurado delante de este host.",
+        tlsShortnameError:
+          "Error de TLS. Los certificados suelen requerir un nombre de dominio completo (p. ej., machine.tailnet.ts.net), o desactiva SSL si este host no usa HTTPS.",
         unableToConnect:
           "No se puede conectar. Comprueba la dirección, el puerto y que este host sea accesible.",
         details: "Detalles:{{detail}}",

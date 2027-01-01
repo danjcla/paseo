@@ -2782,6 +2782,8 @@ export const zhCN: TranslationResources = {
         hostNotFound: "未找到主机。请检查主机名后重试。",
         hostUnreachable: "主机不可达。请检查网络和防火墙。",
         tlsError: "TLS 错误。除非此主机前方配置了 HTTPS，否则请关闭 SSL。",
+        tlsShortnameError:
+          "TLS 错误。证书通常需要完整域名（例如 machine.tailnet.ts.net）；如果此主机未启用 HTTPS，请关闭 SSL。",
         unableToConnect: "无法连接。请检查地址、端口，并确认此主机可达。",
         details: "详情：{{detail}}",
       },
